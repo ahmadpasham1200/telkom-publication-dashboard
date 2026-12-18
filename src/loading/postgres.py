@@ -39,10 +39,10 @@ Bentuk pemanggilan
     from src.loading.postgres import load_scholar_run
 
     # Semua koneksi dibuat & ditutup oleh file ini
-    load_scholar_run(envelope, scholar_id="8kDg_v4AAAAJ")
+    load_scholar_run(envelope, scholar_id="SCHOLAR_ID_ANDA")
 
     # Dua koneksi DIPISAH, masing-masing milik sendiri
-    load_scholar_run(envelope, scholar_id="8kDg_v4AAAAJ",
+    load_scholar_run(envelope, scholar_id="SCHOLAR_ID_ANDA",
                      conn=koneksi_core, raw_conn=koneksi_raw)
 
   `scholar_id` ADALAH PARAMETER WAJIB
@@ -161,6 +161,7 @@ Yang SENGAJA tidak dikerjakan
 
 import json
 import os
+import re
 import uuid
 import warnings
 from datetime import date, datetime, timezone
@@ -168,7 +169,7 @@ from pathlib import Path
 
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql as pg
-from sqlalchemy.engine import URL
+from sqlalchemy.engine import URL, make_url
 
 # Mapper memakai nama kolom core sebagai kunci dict, jadi modul ini
 # butuh fungsi itu. Import dicoba dengan dua gaya supaya file bisa
@@ -183,6 +184,13 @@ try:
     from src.transformation.publications import to_core_rows, _rapikan_teks
 except ImportError:  # pragma: no cover - jalur alternatif
     from transformation.publications import to_core_rows, _rapikan_teks
+
+# Penanda tag sinyal pembatasan di error_message: SATU konstanta yang
+# juga dipakai scraper saat menulis tag (modul tanpa efek samping).
+try:
+    from src.ingestion.sinyal_pembatasan import pola_like_sinyal_pembatasan
+except ImportError:  # pragma: no cover - jalur alternatif
+    from ingestion.sinyal_pembatasan import pola_like_sinyal_pembatasan
 
 
 __all__ = [
@@ -1199,7 +1207,109 @@ def connect(dotenv_path=None, url=None, echo=False):
         print(make_url(engine.url).render_as_string(hide_password=True))
     """
     _pastikan_driver_ada()
-    return build_engine(dotenv_path=dotenv_path, url=url, echo=echo).connect()
+    try:
+        return build_engine(dotenv_path=dotenv_path, url=url,
+                            echo=echo).connect()
+    except Exception as exc:
+        # Pesan galat dari URL yang tidak bisa diparse (dan kadang dari
+        # driver) bisa memuat URL utuh beserta password-nya. Bila
+        # password --url muncul di mana pun dalam rantai exception,
+        # ganti dengan LoaderError yang sudah disensor dan putuskan
+        # rantainya (from None) supaya traceback pun tidak membocorkan.
+        # Bila tidak ada yang bocor, exception asli naik apa adanya
+        # (jenisnya tidak berubah bagi pemanggil lain).
+        if url and _rantai_memuat_rahasia(exc, url):
+            raise LoaderError(
+                "Koneksi database gagal ({}): {}".format(
+                    type(exc).__name__, sensor_rahasia(str(exc), url))
+            ) from None
+        raise
+
+
+def _rahasia_dari_url(url):
+    """Kumpulkan password dari URL koneksi (bentuk mentah dan hasil
+    decode), untuk disensor dari teks keluaran."""
+    rahasia = set()
+    teks = str(url or "")
+    cocok = re.search(r"://[^:/@\s]*:([^@\s]*)@", teks)
+    if cocok and cocok.group(1):
+        rahasia.add(cocok.group(1))
+    try:
+        sandi = make_url(teks).password
+    except Exception:
+        sandi = None
+    if sandi:
+        rahasia.add(str(sandi))
+    return rahasia
+
+
+def sensor_rahasia(teks, url=None):
+    """Hapus URL utuh dan password `url` dari `teks`.
+
+    Dipakai untuk SEMUA teks yang mungkin memuat --url sebelum
+    dicetak atau dimasukkan ke pesan galat. `url` None -> teks apa
+    adanya (konfigurasi .env tidak pernah masuk ke teks keluaran).
+    """
+    teks = str(teks)
+    if not url:
+        return teks
+    teks = teks.replace(str(url), "<URL disembunyikan>")
+    for sandi in sorted(_rahasia_dari_url(url), key=len, reverse=True):
+        teks = teks.replace(sandi, "***")
+    return teks
+
+
+def _rantai_memuat_rahasia(exc, url):
+    """True bila teks exception (termasuk __cause__/__context__)
+    memuat password atau URL utuh `url`."""
+    rahasia = _rahasia_dari_url(url) | {str(url)}
+    dilihat = set()
+    while exc is not None and id(exc) not in dilihat:
+        dilihat.add(id(exc))
+        teks = "{} {}".format(exc, getattr(exc, "args", ""))
+        if any(s and s in teks for s in rahasia):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def deskripsi_target_db(url=None, dotenv_path=None):
+    """Target database tanpa rahasia: {"database", "host", "port"}.
+
+    Tidak membuka koneksi. Sumbernya SAMA dengan connect(): `url`
+    bila diberikan (mis. --url), selain itu POSTGRES_* dari
+    environment/.env. User, password, dan URL utuh tidak pernah
+    dikembalikan.
+    """
+    if url:
+        try:
+            alamat = make_url(str(url))
+        except Exception:
+            return {"database": "(URL tidak valid)", "host": None,
+                    "port": None}
+        return {"database": alamat.database or "(tanpa nama)",
+                "host": alamat.host, "port": alamat.port or DEFAULT_PORT}
+    from dotenv import load_dotenv
+
+    load_dotenv(Path(dotenv_path) if dotenv_path else _lokasi_env_default())
+    try:
+        port = _ambil_int_env(ENV_PORT, DEFAULT_PORT)
+    except LoaderError:
+        port = None
+    return {
+        "database": (os.getenv(ENV_DB) or "").strip() or "(belum diisi)",
+        "host": (os.getenv(ENV_HOST) or "").strip() or DEFAULT_HOST,
+        "port": port,
+    }
+
+
+def teks_target_db(url=None, dotenv_path=None):
+    """Baris banner: "Target database: <nama_db> di <host>:<port>"."""
+    target = deskripsi_target_db(url=url, dotenv_path=dotenv_path)
+    host = target["host"] or "(socket lokal)"
+    port = target["port"] if target["port"] is not None else "?"
+    return "Target database: {} di {}:{}".format(
+        target["database"], host, port)
 
 
 # ============================================================
@@ -2204,7 +2314,7 @@ def _mulai_transaksi(conn, untuk="load_scholar_run()"):
 
 def write_raw_scrape_result(envelope, scholar_id, raw_conn=None,
                             scraped_at=None, baris_referensi=None,
-                            keluaran_author=None):
+                            keluaran_author=None, url=None):
     """Tulis satu run envelope ke raw, lalu COMMIT.
 
     Ini adalah LANGKAH PERTAMA dari pipeline dan selalu dijalankan,
@@ -2257,6 +2367,10 @@ def write_raw_scrape_result(envelope, scholar_id, raw_conn=None,
         koneksi dari .env, commit, lalu menutupnya. Kalau
         diberikan, file ini tetap commit; menutup koneksi itu
         tetap urusan pemanggil.
+    url : str | None, opsional
+        URL koneksi lengkap (mis. dari --url). Dipakai HANYA bila
+        fungsi ini membuka koneksinya sendiri; None = konfigurasi
+        environment/.env (perilaku lama).
     scraped_at : datetime | None, opsional
         Waktu penulisan, sebagai jam dinding UTC tanpa zona
         waktu. Default: sekarang (lihat _utc_naif). Argumen ini
@@ -2459,7 +2573,7 @@ def write_raw_scrape_result(envelope, scholar_id, raw_conn=None,
 
     conn_milik_sendiri = raw_conn is None
     if conn_milik_sendiri:
-        raw_conn = connect()
+        raw_conn = connect(url=url)
 
     # BEGIN di luar try berikutnya dengan sengaja: kalau dia gagal,
     # tidak ada transaksi yang perlu di-rollback, dan pesan
@@ -2617,7 +2731,7 @@ def write_raw_scrape_result(envelope, scholar_id, raw_conn=None,
 
 
 def load_core_rows(core, conn=None, run_id=None, profil=None,
-                   baris_referensi=None):
+                   baris_referensi=None, url=None):
     """Muat hasil mapper (5 bucket) ke staging + core dalam satu transaksi.
 
     Parameter
@@ -2631,6 +2745,10 @@ def load_core_rows(core, conn=None, run_id=None, profil=None,
         membuka koneksi dari .env lalu menutupnya lagi setelah
         selesai. Fungsi ini TIDAK menyentuh raw: pemanggil yang
         butuh raw memanggil write_raw_scrape_result() lebih dulu.
+    url : str | None, opsional
+        URL koneksi lengkap (mis. dari --url). Dipakai HANYA bila
+        fungsi ini membuka koneksinya sendiri; None = konfigurasi
+        environment/.env (perilaku lama).
     run_id : str | None, opsional
         Dipakai untuk pesan error, supaya kegagalan bisa
         dikaitkan ke run tertentu.
@@ -2743,7 +2861,7 @@ def load_core_rows(core, conn=None, run_id=None, profil=None,
 
     conn_milik_sendiri = conn is None
     if conn_milik_sendiri:
-        conn = connect()
+        conn = connect(url=url)
 
     trans = _mulai_transaksi(conn)
     try:
@@ -2963,7 +3081,7 @@ def load_core_rows(core, conn=None, run_id=None, profil=None,
 
 
 def load_scholar_run(envelope, scholar_id, conn=None, raw_conn=None,
-                     raw_only=False, baris_referensi=None):
+                     raw_only=False, baris_referensi=None, url=None):
     """Muat satu run envelope: raw dulu (commit), lalu core (satu transaksi).
 
     Ini orchestrator dua tahap. Urutannya TIDAK boleh ditukar,
@@ -3015,6 +3133,11 @@ def load_scholar_run(envelope, scholar_id, conn=None, raw_conn=None,
         sebagai error, hanya sebagai data hilang tanpa jejak,
         jadi modul ini menolaknya dengan LoaderError alih-alih
         issuing warning yang mudah terlewat.
+    url : str | None, opsional
+        URL koneksi lengkap (mis. dari --url). Dipakai HANYA bila
+        raw_conn/conn None dan koneksi dibuka di sini (raw MAUPUN
+        core), supaya keduanya selalu ke target yang sama; None = konfigurasi
+        environment/.env (perilaku lama).
     raw_only : bool, opsional
         Kalau True, fungsi ini berhenti SETELAH tahap raw selesai
         dan ter-commit. to_core_rows() dan load_core_rows() TIDAK
@@ -3121,8 +3244,8 @@ def load_scholar_run(envelope, scholar_id, conn=None, raw_conn=None,
 
     Contoh
     -------
-        envelope = scrape_scholar("8kDg_v4AAAAJ")
-        statistik = load_scholar_run(envelope, scholar_id="8kDg_v4AAAAJ")
+        envelope = scrape_scholar("SCHOLAR_ID_ANDA")
+        statistik = load_scholar_run(envelope, scholar_id="SCHOLAR_ID_ANDA")
         print(statistik["status"], statistik["raw_result_id"],
               statistik["authors_created"])
     """
@@ -3162,10 +3285,14 @@ def load_scholar_run(envelope, scholar_id, conn=None, raw_conn=None,
     # "statistik" (sembilan kunci, termasuk hasil penyimpanan nyata
     # ke raw.scholar_publication_author di dalam transaksi raw).
     keluaran_author = {}
+    # `url` hanya diteruskan bila diisi: tanpa url, pemanggilan persis
+    # sama dengan sebelum parameter ini ada (perilaku lama utuh).
+    opsi_url = {"url": url} if url is not None else {}
     raw_result_id = write_raw_scrape_result(
         envelope, raw_conn=raw_conn, scholar_id=scholar_id,
         baris_referensi=baris_referensi,
         keluaran_author=keluaran_author,
+        **opsi_url,
     )
 
     # Statistik author untuk digabung ADDITIF ke setiap titik keluar.
@@ -3298,7 +3425,7 @@ def load_scholar_run(envelope, scholar_id, conn=None, raw_conn=None,
             "elapsed": data.get("elapsed"),
         }
     statistik = load_core_rows(core, conn=conn, run_id=run_id, profil=profil,
-                               baris_referensi=baris_referensi)
+                               baris_referensi=baris_referensi, **opsi_url)
     statistik["raw_result_id"] = raw_result_id
     # Gabung ADDITIF ketujuh kunci statistik author (P58). Kunci ini
     # tidak pernah tumpang tindih dengan kunci yang dikembalikan
@@ -3366,3 +3493,74 @@ def ids_riwayat_lengkap(scholar_ids, url=None) -> set:
         return {row[0] for row in conn.execute(sql, {"ids": list(scholar_ids)})}
     finally:
         conn.close()
+
+
+# ------------------------------------------------------------
+# Pemeriksaan sebelum scraping (fail-fast + cooldown)
+# ------------------------------------------------------------
+# Dipakai run_pipeline/run_batch SEBELUM browser dibuka. Keduanya
+# hanya menjalankan SELECT; tidak pernah menulis ke database.
+
+# Penanda pembatasan akses di raw_envelope->>'error_message'. Semua
+# pesan ini dibuat oleh scraper sendiri (scrape_scholar_playwright):
+#   "HTTP 429 ..."            - 429 di navigasi awal/paging/detail,
+#                               termasuk run lama yang tercatat TIMEOUT
+#                               dengan pesan "HTTP 429 dari server";
+#   "captcha / unusual ..."   - captcha di navigasi awal/paging/detail;
+#   "... (sorry-page) ..."    - redirect ke halaman blokir Google;
+#   "HTTP 403 ..."            - akses ditolak (navigasi awal/detail);
+#   "[sinyal pembatasan: ...]" - tag yang SELALU ditaruh scraper di awal
+#                               error_message bila terjadi 429/blokir,
+#                               walaupun pesan pertamanya galat lain.
+# Blokir di tengah run (setelah data ada) berstatus PARTIAL_SUCCESS,
+# jadi status saja tidak cukup; pesannya ikut dicocokkan.
+POLA_PESAN_PEMBATASAN = ("%HTTP 429%", "%captcha%", "%sorry-page%",
+                         "%HTTP 403%", pola_like_sinyal_pembatasan())
+STATUS_PEMBATASAN = ("RATE_LIMITED", "BLOCKED")
+
+
+def cek_koneksi_db(url=None) -> None:
+    """Pastikan database target bisa dihubungi (SELECT 1).
+
+    Melempar exception bila koneksi atau query gagal; pemanggil yang
+    memutuskan pesan dan exit code. Tidak menulis apa pun.
+    """
+    conn = connect(url=url)
+    try:
+        conn.execute(sa.text("SELECT 1")).scalar_one()
+    finally:
+        conn.close()
+
+
+def run_pembatasan_terakhir(url=None):
+    """Run RAW terbaru yang menandakan pembatasan akses Google Scholar.
+
+    Global (tidak per scholar_id): pembatasan berlaku untuk alamat
+    asal permintaan, bukan untuk satu profil. Cocok bila status
+    RATE_LIMITED/BLOCKED, atau error_message memuat salah satu
+    POLA_PESAN_PEMBATASAN (pencocokan tanpa membedakan huruf besar).
+
+    Nilai balik: dict {result_id, scholar_id, status, scraped_at,
+    error_message} atau None bila tidak ada. `scraped_at` adalah UTC
+    tanpa zona waktu (lihat _utc_naif). Melempar exception bila DB
+    tidak bisa dibaca. Hanya SELECT.
+    """
+    sql = sa.text(
+        "SELECT result_id, scholar_id, status, scraped_at, "
+        "       raw_envelope->>'error_message' AS error_message "
+        "FROM raw.scholar_scrape_result "
+        "WHERE status IN :status "
+        "   OR raw_envelope->>'error_message' ILIKE ANY (:pola) "
+        "ORDER BY scraped_at DESC NULLS LAST, result_id DESC "
+        "LIMIT 1"
+    ).bindparams(sa.bindparam("status", expanding=True))
+
+    conn = connect(url=url)
+    try:
+        baris = conn.execute(sql, {
+            "status": list(STATUS_PEMBATASAN),
+            "pola": list(POLA_PESAN_PEMBATASAN),
+        }).mappings().first()
+    finally:
+        conn.close()
+    return dict(baris) if baris is not None else None

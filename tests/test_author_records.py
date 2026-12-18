@@ -264,6 +264,22 @@ def test_elipsis_di_daftar_terpotong_tidak_jadi_nama():
     assert "..." not in [r["author_name"] for r in hasil]
 
 
+def test_elipsis_unicode_tunggal_tidak_jadi_nama():
+    """"…" Unicode tunggal kini dibuang _pecah_penulis (dulu lolos
+    sebagai nama); penanda terpotong tetap terdeteksi."""
+    hasil = bangun_record_author("A B, C D, \u2026", SUMBER_DAFTAR)
+    assert [r["author_name"] for r in hasil] == ["A B", "C D"]
+    assert all(r["daftar_terpotong"] is True for r in hasil)
+    assert bangun_record_author("\u2026", SUMBER_DETAIL) == []
+
+
+def test_nama_diakhiri_elipsis_tetap_nama():
+    hasil = bangun_record_author("A B, C D\u2026", SUMBER_DAFTAR)
+    assert [r["author_name"] for r in hasil] == ["A B", "C D\u2026"]
+    # bukan token elipsis berdiri sendiri -> bukan penanda terpotong
+    assert all(r["daftar_terpotong"] is False for r in hasil)
+
+
 def test_sumber_daftar_fallback_tetap_bekerja():
     """Gagal detail -> pemanggil memakai string daftar, sumber ikut."""
     baris = [{"no": 1, "nama": "Tri Agus Djoko Kuntjoro",

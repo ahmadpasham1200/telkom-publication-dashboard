@@ -9,11 +9,12 @@ Modul ini BUKAN skrip mandiri. Ia tidak punya entry point dan tidak
 dipanggil lewat `python scrape_scholar_playwright.py`; dipakai sebagai
 library oleh pipeline:
 
-    python src/pipeline/run_pipeline.py --id 8kDg_v4AAAAJ
+    python src/pipeline/run_pipeline.py --id SCHOLAR_ID_ANDA
 
-Yang diimpor pipeline: scrape_scholar(), print_table(), MAX_BATCHES,
-SCHOLAR_ID_DEFAULT. Kalau butuh menjalankan scraping sekali tanpa
-database, panggil scrape_scholar() dari kode sendiri.
+Yang diimpor pipeline: scrape_scholar(), print_table(), MAX_BATCHES.
+Tidak ada scholar_id bawaan: ID profil selalu diberikan pemanggil
+(--id wajib di run_pipeline). Kalau butuh menjalankan scraping sekali
+tanpa database, panggil scrape_scholar() dari kode sendiri.
 
 Butuh install sekali:
     pip install playwright beautifulsoup4
@@ -29,6 +30,7 @@ import sys
 import time
 import uuid
 from datetime import datetime, timezone
+from collections import Counter
 from urllib.parse import unquote, urlsplit, urljoin, parse_qs
 
 # ------------------------------------------------------------
@@ -42,11 +44,19 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 
+# Teks tag sinyal pembatasan: satu sumber bersama dengan query
+# cooldown di loader (lihat src/ingestion/sinyal_pembatasan.py).
+try:
+    from src.ingestion.sinyal_pembatasan import (
+        JENIS_SINYAL_429, JENIS_SINYAL_BLOKIR, tag_sinyal_pembatasan)
+except ImportError:  # pragma: no cover - jalur alternatif
+    from sinyal_pembatasan import (  # type: ignore[no-redef]
+        JENIS_SINYAL_429, JENIS_SINYAL_BLOKIR, tag_sinyal_pembatasan)
+
+
 # ============================================================
 # KONFIGURASI
 # ============================================================
-
-SCHOLAR_ID_DEFAULT = "8kDg_v4AAAAJ"
 
 # Nilai status yang mungkin dikembalikan oleh scrape_scholar().
 # RATE_LIMITED = HTTP 429 teramati (navigasi awal / paging / detail):
@@ -72,9 +82,10 @@ DOMAINS = [
     "scholar.google.co.jp",
 ]
 
-# Google Scholar memaksa halaman profil ke 20 baris per muat, jadi
-# parameter pagesize di URL tidak berpengaruh. Batas ini hanya
-# pengaman supaya tidak klik "Tampilkan lainnya" tanpa henti.
+# Jumlah baris per muat halaman profil, dan pengaruh parameter
+# cstart/pagesize di URL terhadapnya, belum terbukti; paging dilakukan
+# lewat klik "Tampilkan lainnya". Batas ini hanya pengaman supaya
+# tidak klik "Tampilkan lainnya" tanpa henti.
 MAX_BATCHES = 60
 
 USER_AGENT = (
@@ -182,29 +193,65 @@ def _make_envelope(*, run_id, started_at, status, records_fetched,
     }
 
 
-def _collect_rows(parsed_rows, failures, start_index):
+# Fase asal failure (kunci "phase", aditif): "daftar" = halaman profil
+# (index = posisi baris di tabel daftar), "detail" = halaman detail
+# (index = posisi di data.rows, dipakai view gabungan daftar-detail).
+FASE_DAFTAR = "daftar"
+FASE_DETAIL = "detail"
+
+
+def _collect_rows(parsed_rows, failures, start_index, posisi_tercatat=None):
     """Pisahkan baris valid dari baris tanpa judul.
 
     Judul adalah kolom NOT NULL di hilir, jadi baris yang terparse tapi
-    tidak punya judul dianggap gagal: dicatat ke `failures` dan TIDAK
-    dimasukkan ke daftar baris valid. Iterasi tetap lanjut ke baris
-    berikutnya.
+    tidak punya judul dianggap gagal: dicatat ke `failures` (fase
+    "daftar") dan TIDAK dimasukkan ke daftar baris valid. Iterasi tetap
+    lanjut ke baris berikutnya.
 
     `start_index` adalah posisi global baris pertama di `parsed_rows`
-    dalam seluruh aliran baris yang sudah diparse (lintas batch), supaya
-    `index` pada tiap failure unik dan bisa dilacak.
+    dalam tabel daftar profil (lintas batch), supaya `index` pada tiap
+    failure bisa dilacak ke posisi barisnya.
+
+    `posisi_tercatat` (opsional, set posisi global): bila diberikan,
+    baris tanpa judul yang posisinya sudah ada di set TIDAK dicatat
+    lagi, lalu posisinya ditambahkan ke set. Dipakai saat paging,
+    karena tabel yang sama bisa terbaca ulang di batch berikutnya.
+    Cara memilih baris valid tidak bergantung pada parameter ini.
     """
     valid = []
     for offset, row in enumerate(parsed_rows):
         if not row.get("title"):
-            failures.append({
-                "index": start_index + offset,
-                "raw_title": row.get("title"),
-                "reason": "missing_title",
-            })
+            posisi = start_index + offset
+            if posisi_tercatat is None or posisi not in posisi_tercatat:
+                failures.append({
+                    "index": posisi,
+                    "raw_title": row.get("title"),
+                    "reason": "missing_title",
+                    "phase": FASE_DAFTAR,
+                })
+                if posisi_tercatat is not None:
+                    posisi_tercatat.add(posisi)
             continue
         valid.append(row)
     return valid
+
+
+def basis_tabel_berikutnya(judul_sebelum, judul_baru, basis):
+    """Posisi global baris pertama tabel yang baru dibaca.
+
+    Setelah klik "Tampilkan lainnya", tabel di halaman bisa memuat
+    ulang baris sebelumnya (DOM kumulatif) atau hanya baris baru (DOM
+    diganti); bentuk mana yang dipakai halaman asli belum terbukti.
+    Penentu: bila awal tabel baru sama persis dengan tabel sebelumnya
+    (urutan judul mentah, termasuk None), tabel dianggap kumulatif dan
+    basis tidak berubah; selain itu tabel dianggap diganti dan basis
+    bergeser sebanyak baris tabel sebelumnya. Fungsi ini hanya untuk
+    index failures; pemilihan baris valid tidak memakainya.
+    """
+    n = len(judul_sebelum)
+    if n and list(judul_baru[:n]) == list(judul_sebelum):
+        return basis
+    return basis + n
 
 
 def _detail_kosong():
@@ -503,10 +550,10 @@ def _ekstrak_doi(detail_link, detail_pdf_link):
 def build_url(uid, start=0, domain=None, hl="id"):
     """URL profil publikasi.
 
-    Parameter cstart & pagesize disertakan karena itu bentuk resmi
-    URL profil, tapi pagesize TIDAK dipakai untuk paging. Google Scholar
-    memaksa halaman profil mulai dari baris pertama apa pun nilai
-    cstart-nya. Paging dilakukan lewat klik tombol "Tampilkan lainnya".
+    Parameter cstart & pagesize disertakan apa adanya (bentuk URL
+    tidak diubah). Pengaruh keduanya terhadap baris yang dimuat belum
+    terbukti, dan scraper tidak memakainya untuk paging: paging
+    dilakukan lewat klik tombol "Tampilkan lainnya".
     """
     host = domain or DOMAINS[0]
     return (
@@ -540,6 +587,50 @@ def _parse_h_index(soup):
             if value.isdigit():
                 return int(value)
     return None
+
+
+PANJANG_JUDUL_DIAGNOSTIK = 80
+
+
+def hitung_elemen_profil(html):
+    """Hitung elemen utama halaman profil untuk diagnostik run tanpa baris.
+
+    Mengembalikan dict berisi bilangan bulat saja ditambah judul
+    halaman yang dipangkas (maksimal PANJANG_JUDUL_DIAGNOSTIK
+    karakter); HTML mentah TIDAK pernah disimpan:
+      gsc_prf_in            - jumlah #gsc_prf_in (nama profil)
+      gsc_a_b               - jumlah #gsc_a_b (badan tabel publikasi)
+      gsc_a_tr              - jumlah tr.gsc_a_tr (baris publikasi)
+      gsc_a_tr_tanpa_judul  - tr.gsc_a_tr tanpa a.gsc_a_at
+      judul_halaman         - teks <title> (spasi dirapikan) atau ""
+    """
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html or "", "html.parser")
+    baris = soup.select("tr.gsc_a_tr")
+    title_tag = soup.find("title")
+    judul = " ".join(title_tag.get_text().split()) if title_tag else ""
+    return {
+        "gsc_prf_in": len(soup.select("#gsc_prf_in")),
+        "gsc_a_b": len(soup.select("#gsc_a_b")),
+        "gsc_a_tr": len(baris),
+        "gsc_a_tr_tanpa_judul": sum(
+            1 for tr in baris if tr.select_one("a.gsc_a_at") is None),
+        "judul_halaman": judul[:PANJANG_JUDUL_DIAGNOSTIK],
+    }
+
+
+def pesan_profil_tanpa_baris(hitungan):
+    """Susun error_message PARSING_ERROR untuk profil tanpa baris terbaca."""
+    return (
+        "profil termuat tetapi tidak ada baris publikasi terbaca "
+        "(selector tidak cocok atau profil kosong; penanda profil kosong "
+        "belum terverifikasi): "
+        "#gsc_prf_in={gsc_prf_in}, #gsc_a_b={gsc_a_b}, "
+        "tr.gsc_a_tr={gsc_a_tr}, tr tanpa judul={gsc_a_tr_tanpa_judul}, "
+        "judul halaman={judul!r}".format(
+            judul=hitungan.get("judul_halaman") or "", **hitungan)
+    )
 
 
 def parse_profile_html(html):
@@ -959,8 +1050,27 @@ def parse_detail_html(html, base_url='https://scholar.google.com'):
     return hasil
 
 
+# Penanda STRUKTURAL halaman blokir / captcha (elemen, bukan kalimat).
+# Bentuk halaman blokir Google belum ada di fixture; penanda ini dipilih
+# karena tidak satu pun muncul di fixture halaman Scholar normal
+# (fixtures/scholar/*.html), sehingga tidak memicu blokir palsu di sana.
+SELEKTOR_BLOKIR = (
+    'iframe[src*="recaptcha"]',
+    ".g-recaptcha",
+    "#recaptcha",
+    "form#captcha-form",
+    'form[action*="/sorry/"]',
+)
+
+
 def detect_block(html):
-    """Deteksi halaman blokir / captcha Google Scholar."""
+    """Deteksi halaman blokir / captcha Google Scholar.
+
+    Dua lapis: penanda teks lama (bahasa Inggris), lalu penanda
+    struktural SELEKTOR_BLOKIR. Parsing HTML hanya dilakukan bila teks
+    memuat "captcha" atau "/sorry/" (semua selektor memerlukannya),
+    supaya halaman normal tetap murah diperiksa.
+    """
     lowered = html.lower()
     markers = [
         "unusual traffic",
@@ -969,7 +1079,14 @@ def detect_block(html):
         "sorry/index",
         "detected unusual",
     ]
-    return any(m in lowered for m in markers)
+    if any(m in lowered for m in markers):
+        return True
+    if "captcha" not in lowered and "/sorry/" not in lowered:
+        return False
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html, "html.parser")
+    return any(soup.select_one(s) is not None for s in SELEKTOR_BLOKIR)
 
 
 def _host_google(host):
@@ -1108,6 +1225,29 @@ async def _ambil_detail_publikasi(page, all_rows, verbose=False):
             })
             continue
 
+        if resp is not None and resp.status == 403:
+            # 403 = akses ditolak: diperlakukan seperti blokir detail
+            # (captcha / sorry-page): HENTIKAN fase detail tanpa retry,
+            # data daftar dipertahankan, run ditandai blokir (memicu
+            # cooldown lewat tag sinyal pembatasan).
+            print(f"    detail {i + 1} HTTP 403 - akses ditolak, "
+                  "hentikan pengambilan detail.")
+            partial_baru = True
+            error_message_baru = (
+                error_message_baru
+                or "detail HTTP 403 - akses ditolak (diperlakukan sebagai "
+                   "blokir), pengambilan detail dihentikan"
+            )
+            failures_baru.append({
+                "index": i,
+                "raw_title": row.get("title"),
+                "reason": "detail_blocked",
+                "detail_url": detail_url,
+                "http_status": 403,
+            })
+            blocked_baru = True
+            break
+
         if resp is not None and resp.status >= 400:
             ke_429 = resp.status == 429
             print(f"    detail {i + 1} HTTP {resp.status}")
@@ -1128,6 +1268,7 @@ async def _ambil_detail_publikasi(page, all_rows, verbose=False):
                 "raw_title": row.get("title"),
                 "reason": "detail_fetch_error",
                 "detail_url": detail_url,
+                "http_status": resp.status,
             })
             if ke_429:
                 # Hormati pembatasan Google Scholar: HENTIKAN loop, jangan
@@ -1245,6 +1386,163 @@ async def _ambil_detail_publikasi(page, all_rows, verbose=False):
             rate_limited_baru)
 
 
+# Tipe sumber daya yang dihitung listener 429: dokumen halaman dan
+# request data (paging "Tampilkan lainnya" memakai XMLHttpRequest ke
+# host Scholar yang sama, lihat JS di fixtures/scholar/profil_hlid.html).
+JENIS_RESPONS_429 = frozenset({"document", "xhr", "fetch"})
+_POLA_HOST_SCHOLAR = re.compile(r"scholar\.google(\.[a-z]{2,3}){1,2}")
+
+
+def _respons_scholar_utama(resp):
+    """True bila respons layak dihitung sebagai 429 paging: tipe
+    document/xhr/fetch DAN host scholar.google.<tld>. Gambar, skrip,
+    analitik, atau host lain yang kebetulan 429 tidak dihitung.
+
+    Konservatif: bila tipe atau host tidak bisa dibaca (atribut tidak
+    ada / exception), respons TETAP dihitung.
+    """
+    try:
+        jenis = resp.request.resource_type
+        host = urlsplit(resp.url).hostname
+    except Exception:
+        return True
+    if not jenis or not host:
+        return True
+    return (jenis in JENIS_RESPONS_429
+            and _POLA_HOST_SCHOLAR.fullmatch(host.lower()) is not None)
+
+
+# ============================================================
+# ERROR_MESSAGE: TAG SINYAL PEMBATASAN + RINGKASAN KEGAGALAN
+# ============================================================
+
+# Batas panjang ringkasan kegagalan (termasuk kurung) yang ditambahkan
+# ke error_message bila data=None. Hanya bagian ringkasan yang
+# dipangkas; tag sinyal dan pesan dasar tidak pernah dipotong.
+PANJANG_RINGKASAN_KEGAGALAN = 300
+JUMLAH_CONTOH_KEGAGALAN = 3
+
+
+def ringkas_kegagalan(failures):
+    """Ringkasan failures untuk run tanpa data (data=None).
+
+    Bentuk: "[kegagalan N: alasan=jumlah, ...; contoh: phase#index
+    alasan, ...]" - jumlah per alasan (urut kemunculan pertama) dan
+    maksimal JUMLAH_CONTOH_KEGAGALAN contoh. Judul TIDAK disertakan.
+    Panjang maksimal PANJANG_RINGKASAN_KEGAGALAN karakter; kelebihan
+    dipangkas dengan akhiran "...]". Daftar kosong -> "".
+    """
+    if not failures:
+        return ""
+    jumlah = Counter(f.get("reason") or "?" for f in failures)
+    per_alasan = ", ".join("{}={}".format(a, n) for a, n in jumlah.items())
+    contoh = ", ".join(
+        "{}#{} {}".format(f.get("phase") or "?",
+                          f.get("index") if f.get("index") is not None
+                          else "?",
+                          f.get("reason") or "?")
+        for f in failures[:JUMLAH_CONTOH_KEGAGALAN]
+    )
+    teks = "[kegagalan {}: {}; contoh: {}]".format(
+        len(failures), per_alasan, contoh)
+    if len(teks) > PANJANG_RINGKASAN_KEGAGALAN:
+        teks = teks[:PANJANG_RINGKASAN_KEGAGALAN - 4] + "...]"
+    return teks
+
+
+def susun_error_message(dasar, *, rate_limited=False, blocked=False,
+                        failures_tanpa_data=None):
+    """Susun error_message akhir envelope.
+
+    Urutan: [tag sinyal pembatasan] <pesan dasar> [ringkasan
+    kegagalan]. Tag selalu di AWAL dan tidak pernah dipotong, supaya
+    429/blokir tetap terekam (dan memicu cooldown) walaupun galat lain
+    terjadi lebih dulu - pesan dasar tetap pesan pertama. Ringkasan
+    hanya untuk run tanpa data (failures tidak ikut tersimpan di
+    envelope) dan satu-satunya bagian yang dipangkas. Hasil kosong ->
+    None (kontrak lama: run bersih tanpa error_message).
+    """
+    bagian = []
+    if rate_limited:
+        bagian.append(tag_sinyal_pembatasan(JENIS_SINYAL_429))
+    if blocked:
+        bagian.append(tag_sinyal_pembatasan(JENIS_SINYAL_BLOKIR))
+    if dasar:
+        bagian.append(str(dasar))
+    ringkasan = ringkas_kegagalan(failures_tanpa_data or [])
+    if ringkasan:
+        bagian.append(ringkasan)
+    return " ".join(bagian) or None
+
+
+# ============================================================
+# PENANTIAN SETELAH KLIK "TAMPILKAN LAINNYA"
+# ============================================================
+
+# Kondisi selesai penantian, dievaluasi berulang di browser oleh
+# page.wait_for_function (polling DOM pasif: tidak mengirim request
+# apa pun). Argumen `n` = jumlah tr.gsc_a_tr SEBELUM klik. Nilai balik:
+#   "bertambah"      - jumlah tr.gsc_a_tr sudah lebih dari n;
+#   "error_paging"   - pesan gagal muat Scholar (#gsc_a_err.gs_vis)
+#                      tampil;
+#   "tombol_selesai" - tombol #gsc_bpf_more hilang/tersembunyi/nonaktif
+#                      DAN spinner #gsc_a_sp sudah mati;
+#   false            - belum selesai, terus menunggu.
+# Tombol nonaktif selagi spinner masih menyala dan baris belum berubah
+# TIDAK mengakhiri penantian (tombol bisa nonaktif selama pemuatan).
+# Penanda #gsc_a_sp / #gsc_a_err / class gs_vis berasal dari JS
+# Scholar di fixtures/scholar/profil_hlid.html (fungsi ze(a)).
+_JS_HASIL_KLIK = """
+(n) => {
+    if (document.querySelectorAll('tr.gsc_a_tr').length > n) {
+        return 'bertambah';
+    }
+    const galat = document.querySelector('#gsc_a_err');
+    if (galat && galat.classList.contains('gs_vis')) {
+        return 'error_paging';
+    }
+    const tombol = document.querySelector('#gsc_bpf_more');
+    const spinner = document.querySelector('#gsc_a_sp');
+    const spinnerMenyala = !!(spinner && spinner.classList.contains('gs_vis'));
+    const tombolSelesai = !tombol
+        || tombol.disabled
+        || tombol.hasAttribute('disabled')
+        || tombol.getClientRects().length === 0;
+    if (tombolSelesai && !spinnerMenyala) {
+        return 'tombol_selesai';
+    }
+    return false;
+}
+"""
+
+
+async def _tunggu_hasil_klik(page, jumlah_sebelum, timeout_ms=TIMEOUT_MS):
+    """Tunggu hasil klik "Tampilkan lainnya" dengan batas waktu.
+
+    Bukan sleep tetap: page.wait_for_function mengevaluasi
+    _JS_HASIL_KLIK berulang sampai bernilai truthy atau batas waktu
+    habis. Tidak ada request tambahan, retry, maupun klik ulang.
+
+    Mengembalikan pasangan (alasan, galat):
+      ("bertambah" | "error_paging" | "tombol_selesai", None)
+      ("batas_waktu", None)  - batas waktu habis tanpa kondisi selesai
+      ("gagal", exc)         - exception lain (mis. halaman bernavigasi
+                               di tengah penantian)
+    """
+    from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+    try:
+        handle = await page.wait_for_function(
+            _JS_HASIL_KLIK, arg=jumlah_sebelum, timeout=timeout_ms,
+        )
+        alasan = await handle.json_value()
+    except PlaywrightTimeoutError:
+        return "batas_waktu", None
+    except Exception as exc:
+        return "gagal", exc
+    return (alasan if isinstance(alasan, str) else "bertambah"), None
+
+
 # ============================================================
 # SCRAPER
 # ============================================================
@@ -1256,18 +1554,14 @@ async def scrape_scholar(uid, headless=True, verbose=True, max_batches=MAX_BATCH
 
     CATATAN PENTING SOAL PAGING
     ----------------------------
-    Parameter cstart & pagesize di URL profil Google Scholar TIDAK bisa
-    dipakai untuk paging. Diuji langsung ke server:
-
-        cstart=0&pagesize=100  -> 10 baris
-        cstart=10&pagesize=100 ->  0 baris  (data yang sama, diulang)
-        cstart=20&pagesize=100 ->  0 baris
-
-    Google Scholar memaksa halaman profil selalustarting dari baris
-    pertama, apa pun nilai cstart. Cara yang benar adalah menekan
-    tombol "Tampilkan lainnya" (#gsc_bpf_more) berulang kali. Tombol
-    ini otomatis becomes disabled (= attribute "disabled") saat semua
-    publikasi sudah termuat.
+    Scraper tidak memakai parameter cstart & pagesize di URL untuk
+    paging; pengaruh kedua parameter itu dan jumlah baris per muat
+    belum terbukti. Paging dilakukan dengan menekan tombol "Tampilkan
+    lainnya" (#gsc_bpf_more) berulang kali; tombol menjadi nonaktif
+    (atribut "disabled") saat semua publikasi sudah termuat. Bentuk
+    tabel setelah klik (baris lama dipertahankan atau diganti) juga
+    belum terbukti di halaman asli; index failures fase daftar
+    ditangani untuk kedua bentuk (lihat basis_tabel_berikutnya).
 
     FASE HALAMAN DETAIL
     -------------------
@@ -1356,7 +1650,15 @@ async def scrape_scholar(uid, headless=True, verbose=True, max_batches=MAX_BATCH
     # HTTP 429 teramati (navigasi awal / paging / detail) -> RATE_LIMITED
     rate_limited = False
     error_message = None
-    parsed_total = 0
+    # Index failures fase daftar: posisi global baris di tabel daftar.
+    # basis_daftar = posisi global baris pertama tabel yang terakhir
+    # dibaca; judul_tabel_terakhir = judul mentah tabel itu (untuk
+    # membedakan DOM kumulatif dari DOM diganti, lihat
+    # basis_tabel_berikutnya); posisi_gagal_daftar = posisi baris tanpa
+    # judul yang sudah dicatat (dedup lintas batch).
+    basis_daftar = 0
+    judul_tabel_terakhir = []
+    posisi_gagal_daftar = set()
     # mode incremental: profil punya publikasi tapi semuanya sudah
     # tersimpan (dihitung setelah filter, dibaca _envelope)
     tanpa_publikasi_baru = False
@@ -1370,7 +1672,11 @@ async def scrape_scholar(uid, headless=True, verbose=True, max_batches=MAX_BATCH
             # tersimpan di RAW -> bukan NO_DATA, ini pemeriksaan yang sukses
             # tanpa publikasi baru. (rate_limited ikut dikecualikan supaya
             # 429 selalu menang sebagai RATE_LIMITED.)
-            status = "SUCCESS"
+            # Kalau daftar tidak terbaca sampai habis (partial: batas
+            # batch, klik gagal, paging tidak maju, ...), publikasi baru
+            # bisa saja ada di halaman yang tidak terbaca: hasilnya
+            # PARTIAL_SUCCESS, tidak boleh SUCCESS maupun NO_DATA.
+            status = "PARTIAL_SUCCESS" if partial else "SUCCESS"
         else:
             status = _classify_status(
                 has_data=has_data,
@@ -1391,7 +1697,12 @@ async def scrape_scholar(uid, headless=True, verbose=True, max_batches=MAX_BATCH
             records_fetched=len(all_rows),
             # run fatal tidak pernah menghitung publikasi -> 0
             records_failed=len(failures) if has_data else 0,
-            error_message=error_message,
+            error_message=susun_error_message(
+                error_message,
+                rate_limited=rate_limited,
+                blocked=blocked,
+                failures_tanpa_data=None if has_data else failures,
+            ),
             data=data,
         )
 
@@ -1419,7 +1730,7 @@ async def scrape_scholar(uid, headless=True, verbose=True, max_batches=MAX_BATCH
             respons_429 = []
 
             def _catat_resp_429(resp):
-                if resp.status == 429:
+                if resp.status == 429 and _respons_scholar_utama(resp):
                     respons_429.append(resp.url)
 
             page.on("response", _catat_resp_429)
@@ -1442,7 +1753,13 @@ async def scrape_scholar(uid, headless=True, verbose=True, max_batches=MAX_BATCH
 
             if resp is not None and resp.status >= 400:
                 print(f"  HTTP {resp.status} dari server, hentikan.")
-                network_error = True
+                if resp.status == 403:
+                    # 403 = akses ditolak: diperlakukan sebagai blokir
+                    # (status BLOCKED, memicu cooldown), bukan galat
+                    # jaringan. 404 / 5xx tetap galat jaringan.
+                    blocked = True
+                else:
+                    network_error = True
                 if resp.status == 429:
                     # 429 = rate limit, bukan timeout biasa; status run
                     # RATE_LIMITED dan pemanggil batch wajib menghentikan
@@ -1499,7 +1816,10 @@ async def scrape_scholar(uid, headless=True, verbose=True, max_batches=MAX_BATCH
                 return _envelope()
 
             # ---------- batch pertama ----------
-            batch_start = parsed_total
+            # Hitungan elemen utama halaman awal (angka + judul halaman
+            # terpangkas, tanpa HTML mentah): bahan diagnostik bila
+            # akhirnya tidak ada baris publikasi yang terbaca.
+            hitungan_awal = hitung_elemen_profil(html)
             try:
                 name, rows, h_index = parse_profile_html(html)
             except Exception as exc:
@@ -1508,13 +1828,19 @@ async def scrape_scholar(uid, headless=True, verbose=True, max_batches=MAX_BATCH
                 partial = True
                 error_message = f"gagal parse batch 1: {exc}"
                 failures.append({
-                    "index": parsed_total,
+                    "index": 0,
                     "raw_title": None,
                     "reason": "batch_parse_error",
+                    "phase": FASE_DAFTAR,
                 })
                 rows = []
-            parsed_total += len(rows)
-            valid = _collect_rows(rows, failures, batch_start)
+            judul_tabel_terakhir = [r.get("title") for r in rows]
+            # Jumlah tr.gsc_a_tr pada HTML terakhir yang di-parse (semua
+            # baris, termasuk yang tanpa judul): pembanding penantian
+            # setelah klik "Tampilkan lainnya".
+            jumlah_tr_terakhir = len(rows)
+            valid = _collect_rows(rows, failures, basis_daftar,
+                                  posisi_gagal_daftar)
             all_rows.extend(valid)
             for r in valid:
                 seen_titles.add(r["title"])
@@ -1563,6 +1889,15 @@ async def scrape_scholar(uid, headless=True, verbose=True, max_batches=MAX_BATCH
                     error_message = error_message or f"klik gagal: {exc}"
                     break
 
+                # Tunggu hasil klik (dibatasi TIMEOUT_MS) SEBELUM HTML
+                # dibaca dan SEBELUM penanda 429 dievaluasi: klik tidak
+                # menunggu XHR paging, jadi tanpa penantian ini HTML
+                # bisa terbaca sebelum baris baru masuk dan 429 yang
+                # datang belakangan terlewat.
+                alasan_tunggu, galat_tunggu = await _tunggu_hasil_klik(
+                    page, jumlah_tr_terakhir,
+                )
+
                 html = await page.content()
                 if respons_429:
                     # 429 teramati pada subrequest paging: hentikan
@@ -1588,7 +1923,27 @@ async def scrape_scholar(uid, headless=True, verbose=True, max_batches=MAX_BATCH
                     )
                     break
 
-                batch_start = parsed_total
+                # Hasil penantian dievaluasi SETELAH 429 dan blokir:
+                # kedua sinyal itu lebih penting daripada alasan
+                # penantian selesai.
+                if alasan_tunggu == "gagal":
+                    print(f"    penantian hasil klik gagal: {galat_tunggu}")
+                    partial = True
+                    error_message = error_message or (
+                        f"penantian hasil klik gagal: {galat_tunggu}"
+                    )
+                    break
+                if alasan_tunggu == "error_paging":
+                    # Scholar sendiri menampilkan pesan gagal memuat.
+                    # Tidak ada klik ulang.
+                    print("    Scholar menampilkan pesan gagal memuat daftar.")
+                    partial = True
+                    error_message = error_message or (
+                        "Scholar menampilkan pesan gagal memuat daftar "
+                        "(#gsc_a_err) setelah klik Tampilkan lainnya"
+                    )
+                    break
+
                 try:
                     _, new_rows, _ = parse_profile_html(html)
                 except Exception as exc:
@@ -1597,14 +1952,21 @@ async def scrape_scholar(uid, headless=True, verbose=True, max_batches=MAX_BATCH
                     partial = True
                     error_message = error_message or f"gagal parse batch {batches + 1}: {exc}"
                     failures.append({
-                        "index": parsed_total,
+                        # posisi global berikutnya yang belum terbaca
+                        "index": basis_daftar + len(judul_tabel_terakhir),
                         "raw_title": None,
                         "reason": "batch_parse_error",
+                        "phase": FASE_DAFTAR,
                     })
                     batches += 1
                     continue
-                parsed_total += len(new_rows)
-                valid_new = _collect_rows(new_rows, failures, batch_start)
+                jumlah_tr_terakhir = len(new_rows)
+                judul_baru = [r.get("title") for r in new_rows]
+                basis_daftar = basis_tabel_berikutnya(
+                    judul_tabel_terakhir, judul_baru, basis_daftar)
+                judul_tabel_terakhir = judul_baru
+                valid_new = _collect_rows(new_rows, failures, basis_daftar,
+                                          posisi_gagal_daftar)
 
                 # hanya ambil yang benar-benar baru ( jagaan duplikat )
                 fresh = [r for r in valid_new if r["title"] not in seen_titles]
@@ -1618,20 +1980,48 @@ async def scrape_scholar(uid, headless=True, verbose=True, max_batches=MAX_BATCH
                           f"(total {len(all_rows)})")
 
                 # tidak ada baris baru = paging tidak maju, berhenti
+                # (tanpa klik kedua).
                 if len(all_rows) == before:
                     if verbose:
                         print("    tidak ada baris baru, berhenti.")
                     partial = True
-                    error_message = error_message or "paging tidak maju"
+                    if alasan_tunggu == "batas_waktu":
+                        error_message = error_message or (
+                            "paging tidak maju: baris baru tidak muncul "
+                            f"dalam {TIMEOUT_MS // 1000} detik setelah "
+                            "klik Tampilkan lainnya"
+                        )
+                    else:
+                        error_message = error_message or "paging tidak maju"
                     break
 
             # ---------- Safety: batas batch tercapai ----------
-            if batches >= max_batches:
-                partial = True
-                error_message = error_message or f"mencapai batas {max_batches} batch"
-                if verbose and len(all_rows):
-                    print(f"   [!] mencapai batas {max_batches} batch, "
-                          f"hasil mungkin belum lengkap.")
+            # Batas tercapai BELUM tentu berarti daftar terpotong: kalau
+            # tombol "Tampilkan lainnya" sudah tidak tampil / nonaktif,
+            # semua publikasi sudah termuat dan run tetap lengkap.
+            # Hanya bila tombol masih tampil DAN aktif (atau keadaannya
+            # tidak bisa dibaca) hasilnya ditandai parsial. Run yang
+            # sudah parsial karena sebab lain tidak diperiksa ulang.
+            if batches >= max_batches and not partial:
+                try:
+                    more = page.locator("#gsc_bpf_more")
+                    masih_ada = (
+                        await more.is_visible()
+                        and await more.get_attribute("disabled") is None
+                    )
+                except Exception as exc:
+                    print(f"    cek tombol setelah batas batch gagal: {exc}")
+                    masih_ada = True
+                if masih_ada:
+                    partial = True
+                    error_message = error_message or f"mencapai batas {max_batches} batch"
+                    if verbose and len(all_rows):
+                        print(f"   [!] mencapai batas {max_batches} batch, "
+                              f"hasil mungkin belum lengkap.")
+                elif verbose:
+                    print(f"    batas {max_batches} batch tercapai, tetapi "
+                          "tombol 'Tampilkan lainnya' sudah tidak aktif: "
+                          "daftar lengkap.")
 
             # ---------- absolutisasi URL detail ----------
             # href dari halaman daftar relatif ("/citations?...");
@@ -1684,12 +2074,32 @@ async def scrape_scholar(uid, headless=True, verbose=True, max_batches=MAX_BATCH
                 error_message = error_message or hasil_error
                 blocked = blocked or hasil_blocked
                 rate_limited = rate_limited or hasil_rate_limited
-                failures.extend(hasil_failures)
+                # kunci "phase" aditif; index detail tetap posisi di
+                # data.rows (dipakai view gabungan daftar-detail).
+                failures.extend({**f, "phase": FASE_DETAIL}
+                                for f in hasil_failures)
 
-            # profil termuat tapi memang tidak punya publikasi
-            if (not all_rows and not failures and not blocked
-                    and not network_error and not parse_error):
-                expected_empty = True
+            # ---------- tidak ada baris publikasi terbaca ----------
+            # Profil yang benar-benar kosong belum bisa dibedakan dari
+            # selector yang tidak cocok: belum ada fixture profil kosong
+            # yang terverifikasi, jadi belum ada penanda kosong yang
+            # dipercaya. Sampai fixture itu ada, kasus ini dicatat
+            # PARSING_ERROR dengan hitungan elemen utama di
+            # error_message (bukan NO_DATA), termasuk bila #gsc_prf_in
+            # tidak ada. expected_empty sengaja tidak pernah diset.
+            # Dikecualikan: hasil filter incremental (semua publikasi
+            # sudah tersimpan) dan run yang sudah punya penanda fatal.
+            if (not all_rows and not tanpa_publikasi_baru
+                    and not blocked and not network_error
+                    and not parse_error and not rate_limited):
+                parse_error = True
+                pesan_kosong = pesan_profil_tanpa_baris(hitungan_awal)
+                error_message = (
+                    pesan_kosong if not error_message
+                    else f"{pesan_kosong} (pesan sebelumnya: {error_message})"
+                )
+                if verbose:
+                    print(f"  [!] {pesan_kosong}")
 
         finally:
             await browser.close()

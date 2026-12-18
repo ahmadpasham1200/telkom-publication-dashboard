@@ -32,3 +32,6 @@ docker/data/
 .DS_Store
 .vscode/
 .idea/
+*.jsonl
+*.dump
+*.backup

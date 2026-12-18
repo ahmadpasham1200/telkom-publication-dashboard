@@ -8,6 +8,11 @@ kolom; ia hanya mengurutkan dua tahap itu dan mencetak ringkasannya.
 Alur
 ----
     1. Ambil --id dari command line.
+    1a. Pemeriksaan awal SEBELUM browser dibuka (hanya SELECT):
+        database RAW bisa dihubungi, dan tidak ada pembatasan akses
+        (HTTP 429 / blokir) yang tercatat dalam --cooldown-jam jam
+        terakhir. Gagal -> berhenti tanpa satu pun permintaan ke
+        Google Scholar.
     2. Panggil scrape_scholar(id) -> envelope.
     3. Buka koneksi PostgreSQL (kredensial dari .env, variabel
        POSTGRES_*).
@@ -35,14 +40,28 @@ Exit code
         Envelope (termasuk data parsial bila ada) tetap tersimpan
         di raw; tidak ada retry otomatis. Pemanggil batch wajib
         menghentikan seluruh batch bila menerima kode ini.
+    4   cooldown aktif: pembatasan akses (HTTP 429, status BLOCKED,
+        atau pesan captcha / sorry-page) tercatat di
+        raw.scholar_scrape_result kurang dari --cooldown-jam jam
+        yang lalu (default 168 = 7 hari). Pesan menyebut waktu
+        pembatasan terakhir (UTC) dan sisa waktu cooldown. Browser
+        tidak dibuka. --paksa melewati pemeriksaan ini.
+    5   database tidak siap: koneksi atau query pemeriksaan awal
+        gagal. Browser tidak dibuka. --paksa TIDAK melewati ini.
     130 dibatalkan pengguna (Ctrl+C).
+
+Kode 4 dan 5 menghentikan seluruh batch (run_batch) tanpa menulis
+progress maupun roster.
 
 Cara menjalankan
 ----------------
-    python src/pipeline/run_pipeline.py --id 8kDg_v4AAAAJ
-    python -m src.pipeline.run_pipeline --id 8kDg_v4AAAAJ --headed
-    python src/pipeline/run_pipeline.py --id 8kDg_v4AAAAJ --tanpa-detail
-    python src/pipeline/run_pipeline.py --id 8kDg_v4AAAAJ --load-core
+    python src/pipeline/run_pipeline.py --id SCHOLAR_ID_ANDA
+    python -m src.pipeline.run_pipeline --id SCHOLAR_ID_ANDA --headed
+    python src/pipeline/run_pipeline.py --id SCHOLAR_ID_ANDA --tanpa-detail
+    python src/pipeline/run_pipeline.py --id SCHOLAR_ID_ANDA --load-core
+
+--id WAJIB: tidak ada scholar_id bawaan, supaya tidak ada profil
+yang ter-scrape hanya karena argumen lupa diisi.
 
 DEFAULT: pipeline BERHENTI setelah envelope tersimpan dan ter-commit
 di raw.scholar_scrape_result (RAW-only). Transformasi dan loading ke
@@ -56,7 +75,9 @@ python-dotenv. Untuk browser: python -m playwright install chromium
 
 import argparse
 import asyncio
+import math
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # --- Bootstrap import -------------------------------------------------
@@ -77,7 +98,6 @@ for _stream in (sys.stdout, sys.stderr):
 
 from src.ingestion.scrape_scholar_playwright import (  # noqa: E402
     MAX_BATCHES,
-    SCHOLAR_ID_DEFAULT,
     print_table,
     scrape_scholar,
 )
@@ -86,8 +106,12 @@ from src.loading.postgres import (  # noqa: E402
     STATUS_RAW_ONLY,
     STATUS_SKIPPED,
     LoaderError,
+    cek_koneksi_db,
     connect,
     load_scholar_run,
+    run_pembatasan_terakhir,
+    sensor_rahasia,
+    teks_target_db,
 )
 
 # Status run yang berarti scraping-nya tidak menghasilkan apa pun.
@@ -97,6 +121,15 @@ from src.loading.postgres import (  # noqa: E402
 STATUS_RUN_GAGAL = {"BLOCKED", "TIMEOUT", "NO_DATA", "PARSING_ERROR",
                     "RATE_LIMITED"}
 
+# Exit code pemeriksaan awal (sebelum browser dibuka).
+EXIT_COOLDOWN = 4
+EXIT_DB_TIDAK_SIAP = 5
+
+# Jendela cooldown bawaan setelah pembatasan akses tercatat: 7 hari.
+# Pembatasan 429 sebelumnya terbukti bertahan sedikitnya 13 hari;
+# nilai ini bisa diubah lewat --cooldown-jam (0 = nonaktif).
+COOLDOWN_JAM_DEFAULT = 168.0
+
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
@@ -104,9 +137,9 @@ def parse_args(argv=None):
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Contoh:\n"
-            "  python src/pipeline/run_pipeline.py --id 8kDg_v4AAAAJ\n"
-            "  python -m src.pipeline.run_pipeline --id 8kDg_v4AAAAJ --headed\n"
-            "  python src/pipeline/run_pipeline.py --id 8kDg_v4AAAAJ --load-core\n"
+            "  python src/pipeline/run_pipeline.py --id SCHOLAR_ID_ANDA\n"
+            "  python -m src.pipeline.run_pipeline --id SCHOLAR_ID_ANDA --headed\n"
+            "  python src/pipeline/run_pipeline.py --id SCHOLAR_ID_ANDA --load-core\n"
             "\n"
             "Default: RAW-ONLY - berhenti setelah simpan ke\n"
             "raw.scholar_scrape_result; transformasi dan loading ke\n"
@@ -119,6 +152,11 @@ def parse_args(argv=None):
             "  2   scraping gagal (BLOCKED/TIMEOUT/NO_DATA/PARSING_ERROR)\n"
             "  3   dihentikan rate limit (HTTP 429); raw tetap tersimpan,\n"
             "      tidak ada retry - batch wajib berhenti bila menerima 3\n"
+            "  4   cooldown aktif: HTTP 429 / blokir tercatat kurang dari\n"
+            "      --cooldown-jam jam lalu; pesan menyebut sisa waktunya.\n"
+            "      Browser tidak dibuka. --paksa melewati pemeriksaan ini\n"
+            "  5   database tidak siap (koneksi/query pemeriksaan awal\n"
+            "      gagal); browser tidak dibuka. --paksa tidak berlaku\n"
             "  130 dibatalkan pengguna (Ctrl+C)\n"
             "\n"
             "Status run:\n"
@@ -133,9 +171,11 @@ def parse_args(argv=None):
             "tersimpan ke raw dan exit code tetap 0.\n"
         ),
     )
-    p.add_argument("--id", dest="uid", default=SCHOLAR_ID_DEFAULT,
-                   help="Google Scholar user ID (bagian setelah ?user=). "
-                        "Nilai ini juga dipakai sebagai scholar_id saat load.")
+    p.add_argument("--id", dest="uid", required=True,
+                   help="WAJIB. Google Scholar user ID (bagian setelah "
+                        "?user=). Nilai ini juga dipakai sebagai scholar_id "
+                        "saat load. Untuk ID berawalan minus gunakan "
+                        "bentuk --id=ID.")
     p.add_argument("--headed", action="store_true",
                    help="Tampilkan browser (berguna kalau kena captcha)")
     p.add_argument("--tanpa-detail", action="store_true",
@@ -150,7 +190,9 @@ def parse_args(argv=None):
                    help="Matikan progress scraper di terminal")
     p.add_argument("--url", default=None,
                    help="URL koneksi PostgreSQL lengkap, menggantikan .env "
-                        "(berguna untuk test).")
+                        "untuk SEMUA operasi database (pemeriksaan awal, "
+                        "penulis RAW, core). Password tidak pernah "
+                        "dicetak.")
     p.add_argument("--echo-sql", action="store_true",
                    help="Cetak SQL yang dijalankan")
     p.add_argument("--raw-only", action="store_true", default=True,
@@ -169,7 +211,29 @@ def parse_args(argv=None):
                         "(semua penulis -> belum_terverifikasi) dan run "
                         "TETAP berjalan - bukan kegagalan "
                         "(default: %(default)s)")
+    p.add_argument("--cooldown-jam", type=_jam_nonnegatif,
+                   default=COOLDOWN_JAM_DEFAULT,
+                   help="Jangan scraping bila pembatasan akses (HTTP 429 "
+                        "atau blokir) tercatat di raw kurang dari N jam "
+                        "yang lalu; 0 = nonaktif (default %(default)s "
+                        "= 7 hari)")
+    p.add_argument("--paksa", action="store_true",
+                   help="Lewati pemeriksaan cooldown (TIDAK disarankan; "
+                        "pemeriksaan database tetap dijalankan)")
     return p.parse_args(argv)
+
+
+def _jam_nonnegatif(teks):
+    """Tipe argparse --cooldown-jam: bilangan hingga >= 0."""
+    try:
+        nilai = float(teks)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "harus berupa angka jam, bukan {!r}".format(teks))
+    if not math.isfinite(nilai) or nilai < 0:
+        raise argparse.ArgumentTypeError(
+            "harus angka hingga dan tidak negatif: {!r}".format(teks))
+    return nilai
 
 
 def _garis(judul):
@@ -222,6 +286,107 @@ def _baca_referensi(path):
         return None, str(exc)
 
 
+def _sekarang_utc_naif():
+    """Jam dinding UTC TANPA zona waktu - bentuk yang sama dengan
+    raw.scholar_scrape_result.scraped_at (lihat _utc_naif di loader).
+    Zona waktu lokal mesin tidak berpengaruh: waktu diminta eksplisit
+    dalam UTC."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _ke_utc_naif(waktu):
+    """Normalkan datetime ke UTC tanpa zona. Nilai naif dianggap sudah
+    UTC (begitulah scraped_at ditulis); nilai berzona dikonversi."""
+    if waktu.tzinfo is not None:
+        return waktu.astimezone(timezone.utc).replace(tzinfo=None)
+    return waktu
+
+
+def sisa_cooldown(waktu_pembatasan, cooldown_jam, sekarang):
+    """Sisa cooldown (timedelta > 0) atau None bila sudah tidak aktif.
+
+    Batas tepat: cooldown aktif selama sekarang < waktu_pembatasan +
+    cooldown_jam; pada detik ke-N jam persis, cooldown sudah selesai.
+    Kedua waktu dibandingkan dalam UTC tanpa zona.
+    """
+    if waktu_pembatasan is None or not cooldown_jam:
+        return None
+    berakhir = (_ke_utc_naif(waktu_pembatasan)
+                + timedelta(hours=cooldown_jam))
+    sisa = berakhir - _ke_utc_naif(sekarang)
+    return sisa if sisa > timedelta(0) else None
+
+
+def _format_sisa(sisa):
+    """timedelta -> "X jam Y menit" (menit dibulatkan ke atas supaya
+    cooldown yang masih aktif tidak pernah tampil "0 jam 0 menit")."""
+    menit = int(math.ceil(sisa.total_seconds() / 60.0))
+    return "{} jam {} menit".format(menit // 60, menit % 60)
+
+
+def periksa_sebelum_scrape(cooldown_jam=COOLDOWN_JAM_DEFAULT, paksa=False,
+                           sekarang=None, url=None):
+    """Pemeriksaan awal SEBELUM browser dibuka. Hanya SELECT.
+
+    1. Database bisa dihubungi (cek_koneksi_db). Target-nya `url`
+       (--url) bila diberikan, selain itu environment/.env - sumber
+       yang SAMA dengan penulis RAW, loader core, dan pembaca riwayat.
+    2. Riwayat pembatasan (run_pembatasan_terakhir): HTTP 429 atau
+       blokir yang tercatat kurang dari `cooldown_jam` jam lalu ->
+       cooldown aktif. `paksa` melewati langkah ini (dengan
+       peringatan), TIDAK melewati langkah 1.
+
+    Nilai balik: None bila boleh lanjut, EXIT_DB_TIDAK_SIAP (5) atau
+    EXIT_COOLDOWN (4) bila harus berhenti. Pesan dicetak di sini.
+    `sekarang` (UTC tanpa zona) hanya untuk tes.
+    """
+    try:
+        cek_koneksi_db(url=url)
+        pembatasan = run_pembatasan_terakhir(url=url)
+    except Exception as exc:
+        sys.stdout.flush()
+        print("DATABASE TIDAK SIAP: {}: {}".format(
+            type(exc).__name__, sensor_rahasia(exc, url)), file=sys.stderr)
+        print("Scraping dibatalkan sebelum browser dibuka; tidak ada "
+              "permintaan ke Google Scholar. Periksa layanan PostgreSQL "
+              "dan konfigurasi koneksi, lalu jalankan lagi.",
+              file=sys.stderr)
+        return EXIT_DB_TIDAK_SIAP
+
+    if sekarang is None:
+        sekarang = _sekarang_utc_naif()
+    waktu = pembatasan.get("scraped_at") if pembatasan else None
+    sisa = sisa_cooldown(waktu, cooldown_jam, sekarang)
+    if sisa is None:
+        return None
+
+    waktu_utc = _ke_utc_naif(waktu)
+    pesan = (pembatasan.get("error_message") or "(tanpa pesan)")[:120]
+    rincian = ("pembatasan akses terakhir tercatat {} UTC (result_id={}, "
+               "status={}, pesan: {})".format(
+                   waktu_utc.strftime("%Y-%m-%d %H:%M:%S"),
+                   pembatasan.get("result_id"), pembatasan.get("status"),
+                   pesan))
+    if paksa:
+        sys.stdout.flush()
+        print("PERINGATAN: --paksa melewati cooldown {} jam; {}. Sisa "
+              "cooldown {}. Melanjutkan scraping berisiko memperpanjang "
+              "pembatasan.".format(cooldown_jam, rincian,
+                                   _format_sisa(sisa)),
+              file=sys.stderr)
+        return None
+
+    berakhir = waktu_utc + timedelta(hours=cooldown_jam)
+    print("COOLDOWN AKTIF: {}.".format(rincian))
+    print("  Jendela {} jam berakhir {} UTC; sisa waktu cooldown: {}."
+          .format(cooldown_jam, berakhir.strftime("%Y-%m-%d %H:%M:%S"),
+                  _format_sisa(sisa)))
+    print("  Browser tidak dibuka; tidak ada permintaan ke Google Scholar."
+          " Jalankan lagi setelah cooldown berakhir (--paksa melewati "
+          "pemeriksaan ini, tidak disarankan).")
+    return EXIT_COOLDOWN
+
+
 def main(argv=None):
     args = parse_args(argv)
 
@@ -240,6 +405,10 @@ def main(argv=None):
     print("  Raw-only   : {}".format(
         "YA (default; berhenti setelah raw)" if args.raw_only
         else "tidak (--load-core; isi staging/core)"))
+    # Target tunggal semua operasi database run ini (pemeriksaan awal,
+    # riwayat cooldown, penulis RAW, loader core). Tanpa user, password,
+    # atau URL utuh.
+    print("  " + teks_target_db(url=args.url))
     if baris_referensi is not None:
         print("  Referensi identitas : {} ({} baris)".format(
             args.referensi_dosen, len(baris_referensi)))
@@ -249,6 +418,23 @@ def main(argv=None):
         print("Referensi identitas tidak dipakai: {}. Semua penulis akan "
               "berstatus belum_terverifikasi. Run tetap lanjut."
               .format(alasan_referensi))
+
+    # ---------- TAHAP 0: PEMERIKSAAN AWAL ----------
+    # Sebelum browser dibuka: database siap dan tidak ada cooldown
+    # pembatasan akses. Gagal -> berhenti, tanpa permintaan apa pun ke
+    # Google Scholar dan tanpa menulis ke database.
+    _garis("TAHAP 0 - PEMERIKSAAN AWAL")
+    try:
+        kode_periksa = periksa_sebelum_scrape(
+            cooldown_jam=args.cooldown_jam, paksa=args.paksa, url=args.url)
+    except KeyboardInterrupt:
+        print("\nDibatalkan pengguna. Tidak ada yang ditulis ke database.")
+        return 130
+    if kode_periksa is not None:
+        return kode_periksa
+    print("  Pemeriksaan awal lolos: database siap{}.".format(
+        "; cooldown dilewati dengan --paksa" if args.paksa
+        else ", tidak ada cooldown aktif"))
 
     # ---------- TAHAP 1: SCRAPE ----------
     _garis("TAHAP 1 - SCRAPE")
@@ -293,16 +479,17 @@ def main(argv=None):
             conn=conn_core,
             raw_only=args.raw_only,
             baris_referensi=baris_referensi,  # None -> belum_terverifikasi
+            url=args.url,  # target tunggal: raw dan core ke DB yang sama
         )
     except LoaderError as exc:
-        print("\nGAGAL load: {}".format(exc))
+        print("\nGAGAL load: {}".format(sensor_rahasia(exc, args.url)))
         print("Run ini TIDAK masuk core. Envelope mentah aman di raw "
               "(kalau tahap raw sempat berhasil), jadi bisa diperiksa "
               "dan dimuat ulang nanti.")
         return 1
     except Exception as exc:
         print("\nGAGAL karena kesalahan tak terduga: {}: {}".format(
-            type(exc).__name__, exc))
+            type(exc).__name__, sensor_rahasia(exc, args.url)))
         print("Contoh penyebab: PostgreSQL belum jalan, port salah, "
               "kredensial .env salah, atau tabel belum dibuat (jalankan "
               "sql/ddl/*.sql dulu).")

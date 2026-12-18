@@ -35,6 +35,20 @@ import pytest  # noqa: E402
 from src.pipeline import run_batch  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _pemeriksaan_awal_offline(monkeypatch):
+    """Pemeriksaan awal (cek DB + riwayat pembatasan) dipalsukan untuk
+    SEMUA tes di file ini: database dianggap siap, tanpa pembatasan
+    tercatat, sehingga tidak ada koneksi PostgreSQL. run_batch memakai
+    modul run_pipeline yang sama, jadi patch di sini berlaku untuk
+    pemeriksaan awal batch, jalur awal, dan jalur incremental. Tes
+    cooldown batch menimpa patch ini sesuai kasus."""
+    monkeypatch.setattr(run_batch.run_pipeline, "cek_koneksi_db",
+                        lambda url=None: None)
+    monkeypatch.setattr(run_batch.run_pipeline, "run_pembatasan_terakhir",
+                        lambda url=None: None)
+
+
 # ============================================================
 # Fixture Excel (dibuat on-the-fly di tmp_path)
 # ============================================================
@@ -1104,7 +1118,7 @@ def test_main_sudah_jalur_incremental(tmp_path, monkeypatch):
     load_panggilan = []
 
     def load_palsu(envelope_arg, scholar_id, conn=None, raw_conn=None,
-                   raw_only=False, baris_referensi=None):
+                   raw_only=False, baris_referensi=None, url=None):
         load_panggilan.append({
             "envelope": envelope_arg,
             "scholar_id": scholar_id,
@@ -1313,6 +1327,41 @@ def test_main_sudah_parsial_pemeriksaan_parsial(tmp_path, monkeypatch):
     data = run_batch.baca_progress(str(progress))
     assert data["ID_A"]["status"] == run_batch.STATUS_OK_RAW
     assert data["ID_A"]["exit_code"] == "0"
+    assert rc == 0
+
+
+def test_main_sudah_parsial_nol_baru_status_belum(tmp_path, monkeypatch):
+    """Incremental tanpa publikasi baru tetapi daftar tidak terbaca
+    habis (PARTIAL_SUCCESS, data None) -> pemeriksaan `parsial` dan
+    status roster `Belum` (opsi A: run berikutnya jalur penuh)."""
+    xlsx = buat_excel(tmp_path / "dosen.xlsx", HEADER_STATUS,
+                      [[1, "Budi Santoso", "ID_A", "sudah",
+                        "belum_diperiksa"]])
+    progress = tmp_path / "p.csv"
+    panggilan_rp = []
+    _pasang_patch_jalan_sendiri(monkeypatch, [0], panggilan_rp)
+
+    envelope = {"status": "PARTIAL_SUCCESS", "data": None,
+                "error_message": "mencapai batas 60 batch"}
+
+    async def scrape_palsu(uid, **kw):
+        return envelope
+
+    monkeypatch.setattr(_mod_scraper(), "scrape_scholar", scrape_palsu)
+
+    pg = _mod_pg()
+    monkeypatch.setattr(pg, "baca_judul_tersimpan",
+                        lambda sid, url=None: ["Judul Lama"])
+    monkeypatch.setattr(pg, "load_scholar_run", lambda *a, **kw: {})
+
+    rc = run_batch.main([
+        "--file", xlsx, "--progress", str(progress), "--jeda", "0",
+    ])
+
+    assert _sel_excel(xlsx, 2, 4) == "Belum"
+    assert _sel_excel(xlsx, 2, 5) == "parsial"
+    data = run_batch.baca_progress(str(progress))
+    assert data["ID_A"]["status"] == run_batch.STATUS_OK_RAW
     assert rc == 0
 
 
@@ -1804,3 +1853,356 @@ def test_main_pesan_berhenti_429_jujur_tanpa_klaim_verifikasi(
     assert "Sukses terverifikasi di RAW" not in keluaran
     assert "Tercatat sukses" in keluaran
     assert "TIDAK diverifikasi" in keluaran
+
+
+# ============================================================
+# Pemeriksaan awal batch: cooldown (4) dan database tidak siap (5)
+# ============================================================
+
+def _isi_excel(path):
+    """Seluruh nilai sel workbook (untuk membuktikan Excel tidak
+    berubah)."""
+    wb = openpyxl.load_workbook(path)
+    try:
+        return [[c.value for c in baris] for baris in wb.active.iter_rows()]
+    finally:
+        wb.close()
+
+
+def _pasang_periksa_berurutan(monkeypatch, hasil):
+    """Ganti run_pipeline.periksa_sebelum_scrape dengan nilai berurutan
+    (panggilan pertama = awal batch); kehabisan -> nilai terakhir."""
+    panggilan = []
+    kode = iter(hasil)
+
+    def periksa(cooldown_jam=None, paksa=False, sekarang=None, url=None):
+        panggilan.append({"cooldown_jam": cooldown_jam, "paksa": paksa})
+        try:
+            return next(kode)
+        except StopIteration:
+            return hasil[-1]
+
+    monkeypatch.setattr(run_batch.run_pipeline, "periksa_sebelum_scrape",
+                        periksa)
+    return panggilan
+
+
+@pytest.mark.parametrize("kode", [4, 5])
+def test_batch_pemeriksaan_awal_gagal_tidak_mulai(tmp_path, monkeypatch,
+                                                  kode):
+    """Cooldown/DB tidak siap di awal batch -> batch tidak dimulai:
+    tidak ada run_pipeline, pastikan_kolom_status tidak dipanggil,
+    progress tidak dibuat, Excel tidak berubah, exit = kode."""
+    xlsx = buat_excel(tmp_path / "dosen.xlsx", HEADER_STATUS,
+                      [[1, "Budi Santoso", "ID_A", "belum",
+                        "belum_diperiksa"]])
+    sebelum = _isi_excel(xlsx)
+    progress = tmp_path / "p.csv"
+    panggilan_rp = []
+    _pasang_patch_jalan_sendiri(monkeypatch, [0], panggilan_rp)
+    kolom = []
+    monkeypatch.setattr(run_batch, "pastikan_kolom_status",
+                        lambda path, url=None: kolom.append(path))
+    _pasang_periksa_berurutan(monkeypatch, [kode])
+
+    rc = run_batch.main([
+        "--file", xlsx, "--progress", str(progress), "--jeda", "0",
+    ])
+
+    assert rc == kode
+    assert panggilan_rp == []
+    assert kolom == []
+    assert not progress.exists()
+    assert _isi_excel(xlsx) == sebelum
+
+
+@pytest.mark.parametrize("kode", [4, 5])
+def test_batch_anak_exit_prapemeriksaan_hentikan_batch(tmp_path,
+                                                       monkeypatch, kode):
+    """Jalur awal: dosen 1 OK, dosen 2 mendapat exit 4/5 dari
+    run_pipeline -> batch berhenti; dosen 2 TIDAK dicatat di progress
+    (bukan GAGAL_SCRAPE), status roster dosen 2 tidak diubah, dosen 3
+    tidak dipanggil; exit batch = kode."""
+    xlsx = buat_excel(tmp_path / "dosen.xlsx", HEADER_STATUS, [
+        [1, "Budi Santoso", "ID_A", "belum", "belum_diperiksa"],
+        [2, "Siti Aminah", "ID_B", "belum", "belum_diperiksa"],
+        [3, "Rina Wati", "ID_C", "belum", "belum_diperiksa"],
+    ])
+    progress = tmp_path / "p.csv"
+    panggilan_rp = []
+    _pasang_patch_jalan_sendiri(monkeypatch, [0, kode, 0], panggilan_rp)
+    ubah = []
+    asli = run_batch.ubah_status_excel
+
+    def ubah_tercatat(path, uid, **kw):
+        ubah.append(uid)
+        return asli(path, uid, **kw)
+
+    monkeypatch.setattr(run_batch, "ubah_status_excel", ubah_tercatat)
+
+    rc = run_batch.main([
+        "--file", xlsx, "--progress", str(progress), "--jeda", "0",
+    ])
+
+    assert rc == kode
+    assert [_nilai(a, "--id") for a in panggilan_rp] == ["ID_A", "ID_B"]
+    data = run_batch.baca_progress(str(progress))
+    assert set(data) == {"ID_A"}
+    assert "ID_B" not in ubah
+    assert _sel_excel(xlsx, 3, 4) == "belum"
+
+
+def test_batch_anak_systemexit_4_hentikan_batch(tmp_path, monkeypatch):
+    """SystemExit(4) dari run_pipeline diperlakukan sama dengan
+    return 4: batch berhenti tanpa record dosen itu."""
+    xlsx = buat_excel(tmp_path / "dosen.xlsx", HEADER_STATUS, [
+        [1, "Budi Santoso", "ID_A", "belum", "belum_diperiksa"],
+        [2, "Siti Aminah", "ID_B", "belum", "belum_diperiksa"],
+    ])
+    progress = tmp_path / "p.csv"
+    _pasang_patch_jalan_sendiri(monkeypatch, [0], [])
+    dipanggil = []
+
+    def rp_systemexit(argv):
+        dipanggil.append(argv)
+        raise SystemExit(4)
+
+    monkeypatch.setattr(run_batch.run_pipeline, "main", rp_systemexit)
+
+    rc = run_batch.main([
+        "--file", xlsx, "--progress", str(progress), "--jeda", "0",
+    ])
+
+    assert rc == 4
+    assert len(dipanggil) == 1
+    assert not progress.exists() or run_batch.baca_progress(
+        str(progress)) == {}
+
+
+def test_batch_incremental_cooldown_tanpa_scrape_tanpa_tulis(
+        tmp_path, monkeypatch):
+    """Jalur incremental (dosen `sudah`): awal batch lolos, pemeriksaan
+    per dosen -> cooldown: scrape_scholar dan baca_judul_tersimpan
+    tidak dipanggil, progress dan Excel tidak berubah, exit 4."""
+    xlsx = buat_excel(tmp_path / "dosen.xlsx", HEADER_STATUS,
+                      [[1, "Budi Santoso", "ID_A", "sudah",
+                        "belum_diperiksa"]])
+    progress = tmp_path / "p.csv"
+    _pasang_patch_jalan_sendiri(monkeypatch, [0], [])
+    periksa = _pasang_periksa_berurutan(monkeypatch, [None, 4])
+    tercatat = {}
+
+    async def scrape_dilarang(uid, **kw):
+        tercatat["scrape"] = True
+        return {"status": "SUCCESS", "data": None}
+
+    def judul_dilarang(sid, url=None):
+        tercatat["judul"] = True
+        return []
+
+    monkeypatch.setattr(_mod_scraper(), "scrape_scholar", scrape_dilarang)
+    monkeypatch.setattr(_mod_pg(), "baca_judul_tersimpan", judul_dilarang)
+    sebelum = _isi_excel(xlsx)
+
+    rc = run_batch.main([
+        "--file", xlsx, "--progress", str(progress), "--jeda", "0",
+    ])
+
+    assert rc == 4
+    assert len(periksa) == 2
+    assert tercatat == {}
+    assert not progress.exists() or run_batch.baca_progress(
+        str(progress)) == {}
+    assert _isi_excel(xlsx) == sebelum
+
+
+def test_batch_cooldown_dan_paksa_diteruskan(tmp_path, monkeypatch):
+    """--cooldown-jam dan --paksa diteruskan ke pemeriksaan awal batch
+    dan ke argv anak; parse asli run_pipeline membacanya."""
+    args = run_batch.parse_args(["--file", "x.xlsx"])
+    assert args.cooldown_jam == 168.0
+    argv = run_batch._argv_run_pipeline(args, "ID_A")
+    assert _nilai(argv, "--cooldown-jam") == "168.0"
+    assert "--paksa" not in argv
+
+    args = run_batch.parse_args(["--file", "x.xlsx", "--cooldown-jam",
+                                 "48", "--paksa"])
+    argv = run_batch._argv_run_pipeline(args, "ID_A")
+    parsed = run_batch.run_pipeline.parse_args(argv)
+    assert parsed.cooldown_jam == 48.0
+    assert parsed.paksa is True
+
+    xlsx = buat_excel(tmp_path / "dosen.xlsx", HEADER_STATUS,
+                      [[1, "Budi Santoso", "ID_A", "belum",
+                        "belum_diperiksa"]])
+    _pasang_patch_jalan_sendiri(monkeypatch, [0], [])
+    periksa = _pasang_periksa_berurutan(monkeypatch, [4])
+    rc = run_batch.main(["--file", xlsx, "--progress",
+                         str(tmp_path / "p.csv"), "--cooldown-jam", "12",
+                         "--paksa"])
+    assert rc == 4
+    assert periksa == [{"cooldown_jam": 12.0, "paksa": True}]
+
+
+# ============================================================
+# Target database tunggal di batch (--url vs environment/.env)
+# ============================================================
+
+def test_batch_target_tunggal_url_semua_operasi(tmp_path, monkeypatch,
+                                                capsys):
+    """--url menunjuk DB berbeda dari environment: pemeriksaan awal
+    (awal batch + jalur incremental), status roster, statistik, judul
+    tersimpan, load incremental, dan argv anak SEMUANYA memakai --url.
+    Banner menyebut DB --url tanpa user/password."""
+    sandi = "SandiBatch77"
+    url = "postgresql+psycopg://penguji:{}@hosturl:6543/db_url".format(sandi)
+    monkeypatch.setenv("POSTGRES_DB", "db_env")
+    xlsx = buat_excel(tmp_path / "dosen.xlsx", HEADER_STATUS, [
+        [1, "Budi Santoso", "ID_A", "belum", "belum_diperiksa"],
+        [2, "Siti Aminah", "ID_B", "sudah", "belum_diperiksa"],
+    ])
+    panggilan_rp = []
+    _pasang_patch_jalan_sendiri(monkeypatch, [0], panggilan_rp)
+    dicatat = []
+    rp = run_batch.run_pipeline
+    monkeypatch.setattr(rp, "cek_koneksi_db",
+                        lambda url=None: dicatat.append(("cek", url)))
+    monkeypatch.setattr(rp, "run_pembatasan_terakhir",
+                        lambda url=None: dicatat.append(("riwayat", url)))
+    monkeypatch.setattr(run_batch, "pastikan_kolom_status",
+                        lambda path, url=None: dicatat.append(("roster", url)))
+
+    def statistik(ids, url=None):
+        dicatat.append(("statistik", url))
+        return {}
+
+    monkeypatch.setattr(run_batch, "_statistik_dari_db", statistik)
+
+    async def scrape_palsu(uid, **kw):
+        return {"status": "SUCCESS", "data": {"rows": []}}
+
+    monkeypatch.setattr(_mod_scraper(), "scrape_scholar", scrape_palsu)
+    pg = _mod_pg()
+
+    def judul(sid, url=None):
+        dicatat.append(("judul", url))
+        return []
+
+    def load(envelope, scholar_id, **kw):
+        dicatat.append(("load", kw.get("url")))
+        return {}
+
+    monkeypatch.setattr(pg, "baca_judul_tersimpan", judul)
+    monkeypatch.setattr(pg, "load_scholar_run", load)
+
+    rc = run_batch.main(["--file", xlsx, "--progress",
+                         str(tmp_path / "p.csv"), "--jeda", "0",
+                         "--url", url])
+
+    assert rc == 0
+    jenis = {n for n, _ in dicatat}
+    assert {"cek", "riwayat", "roster", "statistik", "judul",
+            "load"} <= jenis
+    assert {u for _, u in dicatat} == {url}
+    assert [_nilai(a, "--url") for a in panggilan_rp] == [url]
+    teks = capsys.readouterr()
+    teks = teks.out + teks.err
+    assert "Target database: db_url di hosturl:6543" in teks
+    assert sandi not in teks
+    assert "db_env" not in teks
+
+
+# ============================================================
+# --tanpa-detail di batch (D9)
+# ============================================================
+
+def test_argv_tanpa_detail_diteruskan_dan_diterima_anak():
+    args = run_batch.parse_args(["--file", "x.xlsx", "--tanpa-detail"])
+    argv = run_batch._argv_run_pipeline(args, "ID_A")
+    assert "--tanpa-detail" in argv
+    assert run_batch.run_pipeline.parse_args(argv).tanpa_detail is True
+
+    args = run_batch.parse_args(["--file", "x.xlsx"])
+    assert "--tanpa-detail" not in run_batch._argv_run_pipeline(args, "ID_A")
+
+
+def _pasang_scrape_terlarang(monkeypatch):
+    """Scraper incremental dan run_pipeline.main tidak boleh dipanggil."""
+    async def scrape_terlarang(*a, **kw):
+        raise AssertionError("scraping tidak boleh terjadi")
+
+    def judul_terlarang(*a, **kw):
+        raise AssertionError("baca_judul_tersimpan tidak boleh dipanggil")
+
+    monkeypatch.setattr(_mod_scraper(), "scrape_scholar", scrape_terlarang)
+    monkeypatch.setattr(_mod_pg(), "baca_judul_tersimpan", judul_terlarang)
+
+
+def test_batch_tanpa_detail_ditolak_bila_ada_kandidat_sudah(tmp_path,
+                                                             monkeypatch,
+                                                             capsys):
+    """Satu kandidat 'sudah' + --tanpa-detail -> exit 2 sebelum scraping
+    apa pun: tidak ada anak, tidak ada scrape incremental, progress tidak
+    ditulis, kolom status roster tidak berubah."""
+    xlsx = buat_excel(tmp_path / "dosen.xlsx", HEADER_STATUS, [
+        [1, "Budi Santoso", "ID_A", "belum", "belum_diperiksa"],
+        [2, "Siti Aminah", "ID_B", "sudah", "belum_diperiksa"],
+    ])
+    progress = tmp_path / "p.csv"
+    panggilan = []
+    _pasang_patch_jalan_sendiri(monkeypatch, [0], panggilan)
+    _pasang_scrape_terlarang(monkeypatch)
+    ubah = []
+    monkeypatch.setattr(run_batch, "ubah_status_excel",
+                        lambda *a, **kw: ubah.append((a, kw)))
+
+    rc = run_batch.main(["--file", xlsx, "--progress", str(progress),
+                         "--jeda", "0", "--tanpa-detail"])
+
+    assert rc == 2
+    assert panggilan == []
+    assert ubah == []
+    assert not progress.exists()
+    err = capsys.readouterr().err
+    assert "DITOLAK: --tanpa-detail" in err
+    assert "1 kandidat" in err
+
+
+def test_batch_tanpa_detail_semua_belum_diteruskan(tmp_path, monkeypatch):
+    """Semua kandidat 'belum' (scrape penuh): --tanpa-detail diteruskan
+    ke setiap anak, batch jalan normal."""
+    xlsx = buat_excel(tmp_path / "dosen.xlsx", HEADER_STATUS, [
+        [1, "Budi Santoso", "ID_A", "belum", "belum_diperiksa"],
+        [2, "Siti Aminah", "ID_B", "belum", "belum_diperiksa"],
+    ])
+    panggilan = []
+    _pasang_patch_jalan_sendiri(monkeypatch, [0], panggilan)
+    _pasang_scrape_terlarang(monkeypatch)
+
+    rc = run_batch.main(["--file", xlsx, "--progress",
+                         str(tmp_path / "p.csv"), "--jeda", "0",
+                         "--tanpa-detail"])
+
+    assert rc == 0
+    assert [_nilai(a, "--id") for a in panggilan] == ["ID_A", "ID_B"]
+    assert all("--tanpa-detail" in a for a in panggilan)
+
+
+def test_batch_tanpa_detail_sudah_di_luar_kandidat_tidak_ditolak(
+        tmp_path, monkeypatch):
+    """Dosen 'sudah' yang tidak masuk kandidat (--mulai melewatinya)
+    tidak memicu penolakan: yang dinilai hanya dosen yang diproses."""
+    xlsx = buat_excel(tmp_path / "dosen.xlsx", HEADER_STATUS, [
+        [1, "Siti Aminah", "ID_B", "sudah", "belum_diperiksa"],
+        [2, "Budi Santoso", "ID_A", "belum", "belum_diperiksa"],
+    ])
+    panggilan = []
+    _pasang_patch_jalan_sendiri(monkeypatch, [0], panggilan)
+    _pasang_scrape_terlarang(monkeypatch)
+
+    rc = run_batch.main(["--file", xlsx, "--progress",
+                         str(tmp_path / "p.csv"), "--jeda", "0",
+                         "--mulai", "2", "--tanpa-detail"])
+
+    assert rc == 0
+    assert [_nilai(a, "--id") for a in panggilan] == ["ID_A"]

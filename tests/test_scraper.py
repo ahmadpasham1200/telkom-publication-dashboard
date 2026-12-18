@@ -1378,10 +1378,20 @@ _HTML_LISTING_BERSIH = (
 )
 
 
+class _FakeRequestList:
+    def __init__(self, resource_type):
+        self.resource_type = resource_type
+
+
 class _FakeRespList:
-    def __init__(self, status=200, url=None):
+    """Respons tiruan. `jenis` opsional = request.resource_type; tanpa
+    `jenis`, atribut `request` tidak ada (meniru fake lama)."""
+
+    def __init__(self, status=200, url=None, jenis=None):
         self.status = status
         self.url = url
+        if jenis is not None:
+            self.request = _FakeRequestList(jenis)
 
 
 class _FakeMorePaging:
@@ -1473,6 +1483,23 @@ class _FakePageList:
 
     async def wait_for_timeout(self, ms):
         self.timeouts.append(ms)
+
+    async def wait_for_function(self, expression, arg=None, timeout=None):
+        """Penantian hasil klik tiruan: catat argumen, langsung selesai
+        dengan alasan "bertambah" (perilaku tes lama tidak berubah)."""
+        self.tunggu_fungsi = getattr(self, "tunggu_fungsi", [])
+        self.tunggu_fungsi.append({"arg": arg, "timeout": timeout})
+        return _FakeHandleJson("bertambah")
+
+
+class _FakeHandleJson:
+    """JSHandle tiruan: json_value() mengembalikan nilai tetap."""
+
+    def __init__(self, nilai):
+        self._nilai = nilai
+
+    async def json_value(self):
+        return self._nilai
 
 
 class _FakeContextList:
@@ -2694,14 +2721,15 @@ def test_incremental_none_perilaku_lama_utuh(monkeypatch):
 # 20. HTTP 429 saat paging (listener event "response")
 # ============================================================
 
-def _emit_response(page, status, url="https://scholar.google.co.id/x"):
+def _emit_response(page, status, url="https://scholar.google.co.id/x",
+                   jenis=None):
     """Pancarkan satu event 'response' palsu ke semua handler terdaftar.
 
     Meniru respons subrequest yang dipicu klik 'Tampilkan lainnya':
     klik tidak mengembalikan objek respons, jadi listener 429 di
     scrape_scholar menerima objek lewat event ini.
     """
-    resp = _FakeRespList(status, url)
+    resp = _FakeRespList(status, url, jenis=jenis)
     for handler in page._handlers.get("response", []):
         handler(resp)
 
@@ -2794,3 +2822,912 @@ def test_listing_429_basi_subresource_tidak_hentikan_klik(monkeypatch):
     data = envelope["data"]
     assert [r["title"] for r in data["rows"]] == ["Judul Satu", "Judul Dua"]
     assert envelope["records_fetched"] == 2
+
+
+# ============================================================
+# 21. Penantian hasil klik "Tampilkan lainnya" (_tunggu_hasil_klik)
+# ============================================================
+
+class _FakeMoreTunda(_FakeMorePaging):
+    """Tombol paging yang memberi tahu halaman saat diklik (mulai
+    hitung waktu kemunculan baris baru), lalu menjadi nonaktif: profil
+    tiruan hanya punya dua batch, jadi loop berhenti rapi setelah satu
+    klik."""
+
+    async def click(self):
+        await super().click()
+        self.page.saat_klik()
+        self._disabled = True
+
+
+class _FakePageTunda(_FakePageList):
+    """Halaman tiruan dengan jam virtual: baris baru masuk ke DOM
+    `tunda_ms` milidetik (virtual) setelah klik.
+
+    - html_awal: DOM sebelum baris baru masuk (batch 1).
+    - html_setelah: DOM setelah baris baru masuk (kumulatif).
+    - tunda_ms=None: baris baru TIDAK PERNAH masuk.
+    - wait_for_function meniru polling Playwright: jam virtual maju
+      100 ms per putaran tanpa sleep sungguhan; batas waktu habis ->
+      playwright TimeoutError (sama seperti Playwright asli).
+    - pancar_429_saat_tunggu: pancarkan respons 429 di tengah
+      penantian (meniru XHR paging yang kena rate limit).
+    - alasan_paksa: kembalikan alasan tertentu ("error_paging") atau
+      exception (lempar) tanpa polling.
+
+    content() TANPA penantian setelah klik mengembalikan html_awal:
+    itulah race yang diperbaiki item 1.
+    """
+
+    def __init__(self, *, html_awal, html_setelah, tunda_ms,
+                 jumlah_tr_awal=1, jumlah_tr_setelah=2,
+                 pancar_429_saat_tunggu=False, alasan_paksa=None,
+                 more=None):
+        more = more if more is not None else _FakeMoreTunda(tampil=True)
+        super().__init__(daftar_html=(), more=more)
+        self._html_awal = html_awal
+        self._html_setelah = html_setelah
+        self._tunda_ms = tunda_ms
+        self._tr_awal = jumlah_tr_awal
+        self._tr_setelah = jumlah_tr_setelah
+        self._pancar_429 = pancar_429_saat_tunggu
+        self._alasan_paksa = alasan_paksa
+        self.jam_ms = 0
+        self._klik_pada = None
+        self.peristiwa = []
+        self.tunggu_fungsi = []
+
+    def saat_klik(self):
+        self.peristiwa.append(("klik", self.jam_ms))
+        self._klik_pada = self.jam_ms
+
+    def _baris_sudah_masuk(self):
+        return (
+            self._klik_pada is not None
+            and self._tunda_ms is not None
+            and self.jam_ms - self._klik_pada >= self._tunda_ms
+        )
+
+    def _jumlah_tr(self):
+        return self._tr_setelah if self._baris_sudah_masuk() else self._tr_awal
+
+    async def wait_for_timeout(self, ms):
+        self.peristiwa.append(("jitter", ms))
+        await super().wait_for_timeout(ms)
+
+    async def content(self):
+        self.peristiwa.append(("content", self.jam_ms))
+        if self._baris_sudah_masuk():
+            return self._html_setelah
+        return self._html_awal
+
+    async def wait_for_function(self, expression, arg=None, timeout=None):
+        from playwright.async_api import TimeoutError as PWTimeoutError
+
+        self.peristiwa.append(("tunggu", self.jam_ms))
+        self.tunggu_fungsi.append({"arg": arg, "timeout": timeout})
+        if self._pancar_429:
+            _emit_response(self, 429)
+        if isinstance(self._alasan_paksa, BaseException):
+            raise self._alasan_paksa
+        if self._alasan_paksa is not None:
+            return _FakeHandleJson(self._alasan_paksa)
+        mulai = self.jam_ms
+        while True:
+            if self._jumlah_tr() > arg:
+                return _FakeHandleJson("bertambah")
+            if self.jam_ms - mulai >= timeout:
+                raise PWTimeoutError(
+                    f"Timeout {timeout}ms exceeded (fake)")
+            self.jam_ms += 100
+            await asyncio.sleep(0)
+
+
+def _html_dua_batch():
+    """(html batch 1, html kumulatif setelah klik) dengan judul unik."""
+    return (
+        _html_profil_multi([("Judul Satu", 1)]),
+        _html_profil_multi([("Judul Satu", 1), ("Judul Dua", 2)]),
+    )
+
+
+def test_tunggu_baris_tertunda_terbaca_setelah_muncul(monkeypatch):
+    """Baris baru masuk 3 detik (virtual) setelah klik: penantian
+    menunggu sampai baris masuk, BARU HTML dibaca -> batch 2 ter-parse,
+    SUCCESS. Tanpa penantian, content() langsung setelah klik masih
+    berisi batch 1 saja (paging dianggap tidak maju)."""
+    awal, setelah = _html_dua_batch()
+    page = _FakePageTunda(html_awal=awal, html_setelah=setelah,
+                          tunda_ms=3000)
+
+    envelope, _ = asyncio.run(_jalankan_listing(monkeypatch, page))
+
+    assert envelope["status"] == "SUCCESS"
+    assert [r["title"] for r in envelope["data"]["rows"]] == [
+        "Judul Satu", "Judul Dua"]
+    assert page._more.klik_dipanggil == 1
+    # pembanding = jumlah tr batch 1; batas waktu = TIMEOUT_MS yang
+    # sudah ada (tidak ada angka jeda baru)
+    assert page.tunggu_fungsi == [
+        {"arg": 1, "timeout": _scrape_mod.TIMEOUT_MS}]
+    # HTML batch 2 dibaca SETELAH baris masuk (jam virtual >= 3000)
+    content_terakhir = [t for j, t in page.peristiwa if j == "content"][-1]
+    assert content_terakhir >= 3000
+
+
+def test_tunggu_baris_tidak_pernah_muncul_partial_tanpa_klik_kedua(
+        monkeypatch):
+    """Baris baru tidak pernah masuk: penantian berakhir di batas waktu
+    (TIMEOUT_MS), hasil PARTIAL_SUCCESS dengan pesan batas waktu, data
+    batch 1 tetap ada, dan TIDAK ada klik kedua."""
+    awal, setelah = _html_dua_batch()
+    page = _FakePageTunda(html_awal=awal, html_setelah=setelah,
+                          tunda_ms=None)
+
+    envelope, _ = asyncio.run(_jalankan_listing(monkeypatch, page))
+
+    assert envelope["status"] == "PARTIAL_SUCCESS"
+    assert page._more.klik_dipanggil == 1
+    assert len(page.tunggu_fungsi) == 1
+    # penantian benar-benar berjalan sampai batas waktu (jam virtual)
+    assert page.jam_ms >= _scrape_mod.TIMEOUT_MS
+    msg = envelope["error_message"] or ""
+    assert "paging tidak maju" in msg
+    assert "{} detik".format(_scrape_mod.TIMEOUT_MS // 1000) in msg
+    assert [r["title"] for r in envelope["data"]["rows"]] == ["Judul Satu"]
+
+
+def test_tunggu_429_saat_penantian_rate_limited(monkeypatch):
+    """429 yang datang SELAMA penantian tetap tertangkap karena penanda
+    429 dievaluasi setelah penantian selesai: RATE_LIMITED, batch hasil
+    klik tidak di-parse, tidak ada klik kedua."""
+    awal, setelah = _html_dua_batch()
+    page = _FakePageTunda(html_awal=awal, html_setelah=setelah,
+                          tunda_ms=500, pancar_429_saat_tunggu=True)
+
+    envelope, _ = asyncio.run(_jalankan_listing(monkeypatch, page))
+
+    assert envelope["status"] == "RATE_LIMITED"
+    assert page._more.klik_dipanggil == 1
+    assert "429" in (envelope["error_message"] or "")
+    # batch 2 tidak di-parse meski barisnya sudah masuk DOM
+    assert [r["title"] for r in envelope["data"]["rows"]] == ["Judul Satu"]
+
+
+def test_tunggu_error_paging_partial_tanpa_klik_ulang(monkeypatch):
+    """#gsc_a_err.gs_vis tampil -> PARTIAL_SUCCESS dengan pesan yang
+    menyebut #gsc_a_err; tidak ada klik ulang."""
+    awal, setelah = _html_dua_batch()
+    page = _FakePageTunda(html_awal=awal, html_setelah=setelah,
+                          tunda_ms=None, alasan_paksa="error_paging")
+
+    envelope, _ = asyncio.run(_jalankan_listing(monkeypatch, page))
+
+    assert envelope["status"] == "PARTIAL_SUCCESS"
+    assert page._more.klik_dipanggil == 1
+    assert "#gsc_a_err" in (envelope["error_message"] or "")
+    assert [r["title"] for r in envelope["data"]["rows"]] == ["Judul Satu"]
+
+
+def test_tunggu_gagal_exception_lain_partial(monkeypatch):
+    """Exception selain TimeoutError di tengah penantian (mis. halaman
+    bernavigasi) -> PARTIAL_SUCCESS, loop berhenti tanpa klik ulang."""
+    awal, setelah = _html_dua_batch()
+    page = _FakePageTunda(html_awal=awal, html_setelah=setelah,
+                          tunda_ms=None,
+                          alasan_paksa=RuntimeError("konteks hancur"))
+
+    envelope, _ = asyncio.run(_jalankan_listing(monkeypatch, page))
+
+    assert envelope["status"] == "PARTIAL_SUCCESS"
+    assert page._more.klik_dipanggil == 1
+    assert "penantian hasil klik gagal" in (envelope["error_message"] or "")
+
+
+def test_tunggu_urutan_jitter_klik_tunggu_content(monkeypatch):
+    """Urutan paging: jitter (tidak berubah) -> klik -> tunggu ->
+    content. content() pertama adalah HTML batch 1 sebelum loop."""
+    awal, setelah = _html_dua_batch()
+    page = _FakePageTunda(html_awal=awal, html_setelah=setelah,
+                          tunda_ms=200)
+
+    envelope, _ = asyncio.run(_jalankan_listing(monkeypatch, page))
+
+    assert envelope["status"] == "SUCCESS"
+    assert [j for j, _ in page.peristiwa] == [
+        "content", "jitter", "klik", "tunggu", "content"]
+    ms_jitter = [t for j, t in page.peristiwa if j == "jitter"][0]
+    assert (_scrape_mod.JITTER_MIN * 1000 <= ms_jitter
+            <= _scrape_mod.JITTER_MAX * 1000)
+
+
+def test_js_hasil_klik_memuat_semua_kondisi_k1():
+    """Ekspresi JS penantian memuat keempat kondisi K1: baris bertambah,
+    #gsc_a_err.gs_vis, tombol hilang/nonaktif, dan syarat spinner
+    #gsc_a_sp mati untuk kondisi tombol (pemeriksaan statis; eksekusi
+    JS nyata tidak dilakukan di tes offline)."""
+    js = _scrape_mod._JS_HASIL_KLIK
+    for potongan in ("tr.gsc_a_tr", "#gsc_a_err", "#gsc_bpf_more",
+                     "#gsc_a_sp", "gs_vis", "disabled",
+                     "tombolSelesai && !spinnerMenyala"):
+        assert potongan in js, potongan
+
+
+# ============================================================
+# 22. Incremental nol-baru yang parsial tidak boleh SUCCESS/NO_DATA
+# ============================================================
+
+async def _jalankan_incremental_batas(monkeypatch, page, tersimpan,
+                                      max_batches):
+    """Seperti _jalankan_scrape_incremental, dengan max_batches eksplisit."""
+    import playwright.async_api as _async_api
+
+    browser = _FakeBrowserList(page)
+    monkeypatch.setattr(
+        _async_api, "async_playwright", lambda: _FakePlaywrightList(browser),
+    )
+    return await _scrape_mod.scrape_scholar(
+        "UJI", headless=True, verbose=False, ambil_detail=True,
+        max_batches=max_batches, judul_sudah_tersimpan=tersimpan,
+    )
+
+
+def test_incremental_nol_baru_batas_batch_partial(monkeypatch):
+    """Semua judul batch 1 sudah tersimpan, tetapi tombol "Tampilkan
+    lainnya" masih ada dan batas batch tercapai: halaman berikutnya
+    tidak terbaca -> PARTIAL_SUCCESS (bukan SUCCESS, bukan NO_DATA)."""
+    page = _FakePageIncremental(
+        daftar_html=[_html_profil_multi([("Judul A", 1)])],
+        paket_detail=[],
+        more=_FakeMorePaging(tampil=True),
+    )
+    tersimpan = {normalisasi_judul("Judul A")}
+    envelope = asyncio.run(_jalankan_incremental_batas(
+        monkeypatch, page, tersimpan, max_batches=1))
+
+    assert envelope["status"] == "PARTIAL_SUCCESS"
+    assert envelope["records_fetched"] == 0
+    assert "batas 1 batch" in (envelope["error_message"] or "")
+    assert page.detail_urls == []
+
+
+def test_incremental_nol_baru_klik_gagal_partial(monkeypatch):
+    """Semua judul batch 1 sudah tersimpan, klik "Tampilkan lainnya"
+    gagal -> PARTIAL_SUCCESS."""
+    page = _FakePageIncremental(
+        daftar_html=[_html_profil_multi([("Judul A", 1)])],
+        paket_detail=[],
+        more=_FakeMorePaging(tampil=True,
+                             klik_error=RuntimeError("elemen tertutup")),
+    )
+    tersimpan = {normalisasi_judul("Judul A")}
+    envelope, _ = asyncio.run(
+        _jalankan_scrape_incremental(monkeypatch, page, tersimpan))
+
+    assert envelope["status"] == "PARTIAL_SUCCESS"
+    assert envelope["status"] != "NO_DATA"
+    assert "klik gagal" in (envelope["error_message"] or "")
+
+
+def test_incremental_nol_baru_paging_tidak_maju_partial(monkeypatch):
+    """Semua judul sudah tersimpan dan baris baru tidak muncul setelah
+    klik (batas waktu penantian) -> PARTIAL_SUCCESS."""
+    awal, setelah = _html_dua_batch()
+    page = _FakePageTunda(html_awal=awal, html_setelah=setelah,
+                          tunda_ms=None)
+    tersimpan = {normalisasi_judul("Judul Satu")}
+    envelope = asyncio.run(_jalankan_incremental_batas(
+        monkeypatch, page, tersimpan, max_batches=60))
+
+    assert envelope["status"] == "PARTIAL_SUCCESS"
+    assert "paging tidak maju" in (envelope["error_message"] or "")
+
+
+# ============================================================
+# 23. Diagnostik profil tanpa baris publikasi (PARSING_ERROR)
+# ============================================================
+
+_KUNCI_ENVELOPE = {
+    "run_id", "source", "started_at", "finished_at", "status",
+    "records_fetched", "records_failed", "error_message", "data",
+}
+
+
+def test_hitung_elemen_profil_fixture_asli():
+    """Fixture profil asli: satu nama, satu badan tabel, 10 baris
+    berjudul; judul halaman terbaca dan tidak melebihi 80 karakter."""
+    hitungan = _scrape_mod.hitung_elemen_profil(_baca("profil_hlid.html"))
+
+    assert hitungan["gsc_prf_in"] == 1
+    assert hitungan["gsc_a_b"] == 1
+    assert hitungan["gsc_a_tr"] == 10
+    assert hitungan["gsc_a_tr_tanpa_judul"] == 0
+    assert 0 < len(hitungan["judul_halaman"]) <= 80
+    # hanya angka + judul halaman; tidak ada HTML mentah
+    for kunci, nilai in hitungan.items():
+        if kunci != "judul_halaman":
+            assert isinstance(nilai, int), kunci
+    assert "<" not in hitungan["judul_halaman"]
+
+
+def test_hitung_elemen_profil_judul_dipangkas_80():
+    """Judul halaman panjang dipangkas tepat 80 karakter; spasi
+    berlebih dirapikan."""
+    judul = "Profil   " + "x" * 200
+    html = "<html><head><title>{}</title></head><body></body></html>".format(
+        judul)
+    hitungan = _scrape_mod.hitung_elemen_profil(html)
+
+    assert len(hitungan["judul_halaman"]) == 80
+    assert hitungan["judul_halaman"].startswith("Profil x")
+    assert hitungan == {
+        "gsc_prf_in": 0, "gsc_a_b": 0, "gsc_a_tr": 0,
+        "gsc_a_tr_tanpa_judul": 0,
+        "judul_halaman": hitungan["judul_halaman"],
+    }
+
+
+def _jalankan_profil_tunggal(monkeypatch, html):
+    page = _FakePageList(daftar_html=[html],
+                         more=_FakeMorePaging(tampil=False))
+    envelope, _ = asyncio.run(_jalankan_listing(monkeypatch, page))
+    return envelope
+
+
+def _pastikan_tanpa_html(envelope):
+    assert set(envelope) == _KUNCI_ENVELOPE
+    assert envelope["data"] is None
+    pesan = envelope["error_message"] or ""
+    for potongan in ("<html", "<body", "<tbody", "<tr", "<div"):
+        assert potongan not in pesan, potongan
+
+
+def test_profil_nama_ada_tanpa_baris_parsing_error(monkeypatch):
+    """Nama profil terbaca, #gsc_a_b ada tapi kosong, tanpa penanda
+    kosong terverifikasi -> PARSING_ERROR (bukan NO_DATA) dengan
+    hitungan elemen dan judul halaman di error_message."""
+    html = (
+        "<html><head><title>Nama Uji - Google Scholar</title></head>"
+        "<body><div id=\"gsc_prf_in\">Nama Uji</div>"
+        "<table><tbody id=\"gsc_a_b\"></tbody></table></body></html>"
+    )
+    envelope = _jalankan_profil_tunggal(monkeypatch, html)
+
+    assert envelope["status"] == "PARSING_ERROR"
+    pesan = envelope["error_message"] or ""
+    assert "#gsc_prf_in=1" in pesan
+    assert "#gsc_a_b=1" in pesan
+    assert "tr.gsc_a_tr=0" in pesan
+    assert "Nama Uji - Google Scholar" in pesan
+    _pastikan_tanpa_html(envelope)
+
+
+def test_profil_baris_tanpa_judul_parsing_error(monkeypatch):
+    """tr.gsc_a_tr ada tetapi tanpa a.gsc_a_at (selector judul tidak
+    cocok) -> PARSING_ERROR dengan jumlah baris tanpa judul."""
+    html = (
+        "<html><head><title>Profil</title></head><body>"
+        "<div id=\"gsc_prf_in\">Nama Uji</div>"
+        "<table><tbody id=\"gsc_a_b\">"
+        "<tr class=\"gsc_a_tr\"><td><span>Judul tanpa anchor</span></td></tr>"
+        "</tbody></table></body></html>"
+    )
+    envelope = _jalankan_profil_tunggal(monkeypatch, html)
+
+    assert envelope["status"] == "PARSING_ERROR"
+    pesan = envelope["error_message"] or ""
+    assert "tr.gsc_a_tr=1" in pesan
+    assert "tr tanpa judul=1" in pesan
+    _pastikan_tanpa_html(envelope)
+
+
+def test_profil_tanpa_nama_tanpa_baris_parsing_error(monkeypatch):
+    """#gsc_prf_in tidak ada dan tidak ada baris -> PARSING_ERROR
+    (keputusan K4), dengan #gsc_prf_in=0 dan judul halaman."""
+    html = (
+        "<html><head><title>Halaman Lain</title></head>"
+        "<body><p>bukan profil</p></body></html>"
+    )
+    envelope = _jalankan_profil_tunggal(monkeypatch, html)
+
+    assert envelope["status"] == "PARSING_ERROR"
+    pesan = envelope["error_message"] or ""
+    assert "#gsc_prf_in=0" in pesan
+    assert "#gsc_a_b=0" in pesan
+    assert "Halaman Lain" in pesan
+    _pastikan_tanpa_html(envelope)
+
+
+def test_profil_tanpa_baris_bukan_no_data_lagi(monkeypatch):
+    """Scraping penuh dengan HTML tanpa baris tidak lagi menghasilkan
+    NO_DATA; incremental nol-baru tetap SUCCESS (lihat tes bagian 19)."""
+    html = "<html><body><div id=\"gsc_prf_in\">Nama</div></body></html>"
+    envelope = _jalankan_profil_tunggal(monkeypatch, html)
+
+    assert envelope["status"] != "NO_DATA"
+    assert envelope["status"] == "PARSING_ERROR"
+
+
+# ============================================================
+# 24. HTTP 403, penanda blokir struktural, dan filter listener 429
+# ============================================================
+
+@pytest.mark.parametrize("status, harap", [
+    (403, "BLOCKED"), (404, "TIMEOUT"), (503, "TIMEOUT"),
+])
+def test_navigasi_awal_403_blocked_404_5xx_jaringan(monkeypatch, status,
+                                                     harap):
+    """403 di navigasi awal -> BLOCKED; 404/5xx tetap status jaringan
+    (TIMEOUT). Kode HTTP selalu ada di error_message."""
+    page = _FakePageList(goto_status=status)
+    envelope, _ = asyncio.run(_jalankan_listing(monkeypatch, page))
+
+    assert envelope["status"] == harap
+    assert "HTTP {}".format(status) in (envelope["error_message"] or "")
+
+
+def test_detail_403_blokir_berhenti_partial(monkeypatch):
+    """403 di fase detail: failure detail_blocked (http_status 403),
+    fase detail BERHENTI (publikasi berikutnya tidak dibuka), data
+    daftar dipertahankan -> PARTIAL_SUCCESS."""
+    page = _FakePageIncremental(
+        daftar_html=[_html_profil_multi([("Judul Satu", 1),
+                                         ("Judul Dua", 2)])],
+        paket_detail=[(403, "")],  # goto detail kedua = IndexError
+    )
+    envelope, _ = asyncio.run(_jalankan_scrape_incremental(monkeypatch, page))
+
+    assert envelope["status"] == "PARTIAL_SUCCESS"
+    assert len(page.detail_urls) == 1
+    gagal = envelope["data"]["failures"]
+    assert [(f["reason"], f["http_status"]) for f in gagal] == [
+        ("detail_blocked", 403)]
+    assert "HTTP 403" in (envelope["error_message"] or "")
+    assert envelope["records_fetched"] == 2
+
+
+def test_detail_404_lanjut_dengan_http_status(monkeypatch):
+    """404 di fase detail tetap detail_fetch_error dan publikasi
+    berikutnya tetap dibuka; kode HTTP tercatat di failure."""
+    page = _FakePageIncremental(
+        daftar_html=[_html_profil_multi([("Judul Satu", 1),
+                                         ("Judul Dua", 2)])],
+        paket_detail=[(404, ""), (200, _HTML_DETAIL_OK)],
+    )
+    envelope, _ = asyncio.run(_jalankan_scrape_incremental(monkeypatch, page))
+
+    assert envelope["status"] == "PARTIAL_SUCCESS"
+    assert len(page.detail_urls) == 2
+    gagal = envelope["data"]["failures"]
+    assert [(f["reason"], f["http_status"]) for f in gagal] == [
+        ("detail_fetch_error", 404)]
+
+
+@pytest.mark.parametrize("potongan", [
+    '<iframe src="https://www.google.com/recaptcha/api2/anchor"></iframe>',
+    '<div class="g-recaptcha" data-sitekey="x"></div>',
+    '<div id="recaptcha"></div>',
+    '<form id="captcha-form" action="index" method="post"></form>',
+    '<form action="https://www.google.com/sorry/index" method="get"></form>',
+])
+def test_detect_block_penanda_struktural(potongan):
+    html = "<html><body>{}</body></html>".format(potongan)
+    assert detect_block(html) is True
+
+
+@pytest.mark.parametrize("nama", ["profil_hlid.html", "detail_1.html",
+                                  "detail_2.html"])
+def test_detect_block_fixture_normal_tidak_terpicu(nama):
+    assert detect_block(_baca(nama)) is False
+
+
+def test_detect_block_kata_captcha_di_teks_biasa_bukan_blokir():
+    """Kata "captcha" di judul publikasi biasa bukan penanda struktural."""
+    html = (
+        "<html><body><table><tr class=\"gsc_a_tr\"><td>"
+        "<a class=\"gsc_a_at\">Deteksi captcha berbasis CNN</a>"
+        "<form action=\"/citations\"></form>"
+        "</td></tr></table></body></html>"
+    )
+    assert detect_block(html) is False
+
+
+class _FakeMoreKlikRespons(_FakeMorePaging):
+    """Klik memancarkan satu respons 429 dengan url/jenis tertentu,
+    lalu tombol nonaktif (profil dua batch)."""
+
+    def __init__(self, url, jenis, **kwargs):
+        super().__init__(tampil=True, **kwargs)
+        self._url = url
+        self._jenis = jenis
+
+    async def click(self):
+        await super().click()
+        _emit_response(self.page, 429, url=self._url, jenis=self._jenis)
+        self._disabled = True
+
+
+@pytest.mark.parametrize("url, jenis, harap", [
+    ("https://scholar.googleusercontent.com/citations?view_op=medium_photo",
+     "image", "SUCCESS"),
+    ("https://www.google-analytics.com/g/collect", "script", "SUCCESS"),
+    ("https://www.google-analytics.com/g/collect", "xhr", "SUCCESS"),
+    ("https://scholar.google.co.id/citations?user=UJI&cstart=20", "xhr",
+     "RATE_LIMITED"),
+    ("https://scholar.google.com/citations?user=UJI", "fetch",
+     "RATE_LIMITED"),
+    ("https://scholar.google.co.id/citations?user=UJI", "document",
+     "RATE_LIMITED"),
+    # tanpa info jenis -> tetap dihitung (konservatif)
+    ("https://scholar.google.co.id/x", None, "RATE_LIMITED"),
+])
+def test_listener_429_hanya_dokumen_xhr_fetch_scholar(monkeypatch, url,
+                                                      jenis, harap):
+    """429 dari sub-resource (gambar, analitik) atau host lain tidak
+    memicu RATE_LIMITED; 429 document/xhr/fetch dari host Scholar, atau
+    tanpa info jenis, tetap memicu."""
+    page = _FakePageList(
+        daftar_html=[
+            _html_profil_multi([("Judul Satu", 1)]),
+            _html_profil_multi([("Judul Satu", 1), ("Judul Dua", 2)]),
+        ],
+        more=_FakeMoreKlikRespons(url, jenis),
+    )
+    envelope, _ = asyncio.run(_jalankan_listing(monkeypatch, page))
+
+    assert envelope["status"] == harap
+    if harap == "SUCCESS":
+        assert envelope["records_fetched"] == 2
+
+
+# ============================================================
+# 25. Tag sinyal pembatasan dan ringkasan kegagalan di error_message
+# ============================================================
+
+import re as _re  # noqa: E402
+
+from src.ingestion import sinyal_pembatasan as _sinyal  # noqa: E402
+from src.loading import postgres as _pg  # noqa: E402
+
+_HTML_DETAIL_CAPTCHA = (
+    "<html><body><div class=\"g-recaptcha\" data-sitekey=\"x\"></div>"
+    "</body></html>"
+)
+
+
+def _like_cocok(pola, teks):
+    """Tiru ILIKE PostgreSQL (wildcard % dan _, tanpa beda huruf)."""
+    regex = "".join(
+        ".*" if c == "%" else "." if c == "_" else _re.escape(c)
+        for c in pola)
+    return _re.fullmatch(regex, teks, flags=_re.IGNORECASE | _re.DOTALL) \
+        is not None
+
+
+def _cocok_cooldown(pesan):
+    return any(_like_cocok(p, pesan) for p in _pg.POLA_PESAN_PEMBATASAN)
+
+
+def test_tag_sinyal_satu_konstanta_dipakai_penulis_dan_query():
+    """Tag penulis dan pola query cooldown berasal dari konstanta yang
+    sama; pola cocok dengan kedua jenis tag."""
+    assert _scrape_mod.tag_sinyal_pembatasan is _sinyal.tag_sinyal_pembatasan
+    assert _sinyal.pola_like_sinyal_pembatasan() in _pg.POLA_PESAN_PEMBATASAN
+    for jenis in (_sinyal.JENIS_SINYAL_429, _sinyal.JENIS_SINYAL_BLOKIR):
+        tag = _sinyal.tag_sinyal_pembatasan(jenis)
+        assert _sinyal.PENANDA_SINYAL_PEMBATASAN in tag
+        assert _like_cocok(_sinyal.pola_like_sinyal_pembatasan(), tag)
+
+
+def test_susun_error_message_tag_di_awal_tidak_terpotong():
+    """Tag di awal, pesan dasar utuh, ringkasan dipangkas <= batas;
+    pola cooldown tetap cocok setelah pemangkasan."""
+    failures = [{"index": i, "reason": "missing_title_{}".format(i),
+                 "phase": "daftar"} for i in range(50)]
+    pesan = _scrape_mod.susun_error_message(
+        "paging tidak maju", blocked=True, failures_tanpa_data=failures)
+
+    assert pesan.startswith("[sinyal pembatasan: blokir] paging tidak maju ")
+    ringkasan = pesan[len("[sinyal pembatasan: blokir] paging tidak maju "):]
+    assert len(ringkasan) <= _scrape_mod.PANJANG_RINGKASAN_KEGAGALAN
+    assert ringkasan.endswith("...]")
+    assert _cocok_cooldown(pesan)
+    # tag tetap utuh walaupun ringkasan dipangkas
+    assert _sinyal.tag_sinyal_pembatasan("blokir") in pesan
+
+
+def test_susun_error_message_tanpa_masalah_tetap_none():
+    assert _scrape_mod.susun_error_message(None) is None
+    assert _scrape_mod.susun_error_message("galat biasa") == "galat biasa"
+    assert not _cocok_cooldown("paging tidak maju")
+
+
+def test_ringkas_kegagalan_jumlah_dan_maksimal_tiga_contoh():
+    failures = [
+        {"index": 3, "reason": "missing_title", "phase": "daftar"},
+        {"index": 7, "reason": "missing_title", "phase": "daftar"},
+        {"index": 10, "reason": "batch_parse_error", "phase": "daftar"},
+        {"index": 12, "reason": "missing_title", "phase": "daftar"},
+    ]
+    teks = _scrape_mod.ringkas_kegagalan(failures)
+
+    assert teks == ("[kegagalan 4: missing_title=3, batch_parse_error=1; "
+                    "contoh: daftar#3 missing_title, daftar#7 "
+                    "missing_title, daftar#10 batch_parse_error]")
+    assert _scrape_mod.ringkas_kegagalan([]) == ""
+
+
+def test_incremental_tanpa_data_failures_terringkas(monkeypatch):
+    """Incremental nol-baru dengan baris tanpa judul: data=None,
+    kontrak 9 kunci utuh, records_failed 0, dan ringkasan kegagalan
+    ada di error_message (sebelumnya hilang)."""
+    html = _html_profil_multi([("Judul A", 1)]).replace(
+        "</table>",
+        "<tr class=\"gsc_a_tr\"><td><span>tanpa anchor</span></td></tr>"
+        "</table>")
+    page = _FakePageIncremental(daftar_html=[html], paket_detail=[])
+    envelope, _ = asyncio.run(_jalankan_scrape_incremental(
+        monkeypatch, page, {normalisasi_judul("Judul A")}))
+
+    assert set(envelope) == _KUNCI_ENVELOPE
+    assert envelope["data"] is None
+    assert envelope["records_failed"] == 0
+    assert envelope["status"] == "SUCCESS"
+    assert "[kegagalan 1: missing_title=1; contoh:" in (
+        envelope["error_message"] or "")
+
+
+def test_blokir_setelah_galat_lain_tetap_terekam(monkeypatch):
+    """Detail 404 (galat pertama) lalu captcha di detail berikutnya:
+    pesan pertama dipertahankan, tag blokir di awal, pola cooldown
+    cocok - run PARTIAL_SUCCESS tetap memicu cooldown."""
+    page = _FakePageIncremental(
+        daftar_html=[_html_profil_multi([("Judul Satu", 1),
+                                         ("Judul Dua", 2)])],
+        paket_detail=[(404, ""), (200, _HTML_DETAIL_CAPTCHA)],
+    )
+    envelope, _ = asyncio.run(_jalankan_scrape_incremental(monkeypatch, page))
+
+    pesan = envelope["error_message"] or ""
+    assert envelope["status"] == "PARTIAL_SUCCESS"
+    assert pesan.startswith("[sinyal pembatasan: blokir] detail HTTP 404")
+    assert _cocok_cooldown(pesan)
+
+
+def test_429_setelah_galat_lain_tetap_terekam(monkeypatch):
+    """Detail 404 lalu 429: RATE_LIMITED, tag HTTP 429 di awal, pesan
+    pertama dipertahankan."""
+    page = _FakePageIncremental(
+        daftar_html=[_html_profil_multi([("Judul Satu", 1),
+                                         ("Judul Dua", 2)])],
+        paket_detail=[(404, ""), (429, "")],
+    )
+    envelope, _ = asyncio.run(_jalankan_scrape_incremental(monkeypatch, page))
+
+    pesan = envelope["error_message"] or ""
+    assert envelope["status"] == "RATE_LIMITED"
+    assert pesan.startswith("[sinyal pembatasan: HTTP 429] detail HTTP 404")
+
+
+def test_pola_cooldown_cocok_di_postgresql_nyata():
+    """Pola POLA_PESAN_PEMBATASAN dievaluasi PostgreSQL sungguhan
+    (ekspresi ILIKE ANY yang sama dengan run_pembatasan_terakhir) atas
+    pesan buatan penulis, termasuk yang ringkasannya dipangkas.
+
+    Hanya ke database publication_test (POSTGRES_DB harus diset
+    eksplisit), transaksi READ ONLY, SELECT atas literal tanpa tabel.
+    Dilewati bila database tidak tersedia.
+    """
+    import os
+
+    import sqlalchemy as sa
+
+    if os.environ.get("POSTGRES_DB") != "publication_test":
+        pytest.skip("butuh POSTGRES_DB=publication_test")
+    try:
+        conn = _pg.connect()
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip("database uji tidak tersedia ({})".format(
+            type(exc).__name__))
+
+    failures = [{"index": i, "reason": "missing_title", "phase": "daftar"}
+                for i in range(80)]
+    pesan_cocok = [
+        _scrape_mod.susun_error_message("galat lain", rate_limited=True),
+        _scrape_mod.susun_error_message("detail HTTP 404", blocked=True,
+                                        failures_tanpa_data=failures),
+        _scrape_mod.susun_error_message(
+            None, blocked=True, failures_tanpa_data=failures),
+        "HTTP 403 dari server",
+    ]
+    pesan_tidak = [
+        _scrape_mod.susun_error_message("paging tidak maju",
+                                        failures_tanpa_data=failures),
+        "detail HTTP 404",
+    ]
+    try:
+        with conn.begin():
+            conn.execute(sa.text("SET TRANSACTION READ ONLY"))
+            assert conn.execute(sa.text("SELECT current_database()")
+                                ).scalar() == "publication_test"
+            hasil = [
+                conn.execute(sa.text("SELECT CAST(:m AS text) ILIKE ANY "
+                                     "(:pola)"),
+                             {"m": m, "pola": list(_pg.POLA_PESAN_PEMBATASAN)}
+                             ).scalar()
+                for m in pesan_cocok + pesan_tidak
+            ]
+    finally:
+        conn.close()
+
+    assert hasil == [True] * len(pesan_cocok) + [False] * len(pesan_tidak)
+
+
+# ============================================================
+# 26. Batas batch: parsial hanya bila tombol masih tampil & aktif
+# ============================================================
+
+class _FakeMoreCekGagal(_FakeMorePaging):
+    async def is_visible(self):
+        raise RuntimeError("locator terlepas")
+
+
+@pytest.mark.parametrize("more, harap", [
+    (_FakeMorePaging(tampil=True), "PARTIAL_SUCCESS"),
+    (_FakeMorePaging(tampil=True, disabled=True), "SUCCESS"),
+    (_FakeMorePaging(tampil=False), "SUCCESS"),
+    (_FakeMoreCekGagal(tampil=True), "PARTIAL_SUCCESS"),
+])
+def test_batas_batch_cek_tombol(monkeypatch, more, harap):
+    """max_batches=1 tercapai: SUCCESS bila tombol tidak tampil atau
+    nonaktif (daftar memang habis); PARTIAL_SUCCESS bila tombol masih
+    tampil dan aktif, atau keadaannya tidak bisa dibaca."""
+    page = _FakePageIncremental(
+        daftar_html=[_html_profil_multi([("Judul A", 1)])],
+        paket_detail=[(200, _HTML_DETAIL_OK)],
+        more=more,
+    )
+    envelope = asyncio.run(_jalankan_incremental_batas(
+        monkeypatch, page, set(), max_batches=1))
+
+    assert envelope["status"] == harap
+    assert envelope["records_fetched"] == 1
+    pesan = envelope["error_message"] or ""
+    assert ("batas 1 batch" in pesan) == (harap == "PARTIAL_SUCCESS")
+    assert more.klik_dipanggil == 0
+
+
+# ============================================================
+# 27. Index failures fase daftar: DOM kumulatif vs DOM diganti
+# ============================================================
+
+_BARIS_TANPA_JUDUL = ('<tr class="gsc_a_tr"><td><span>tanpa anchor</span>'
+                      "</td></tr>")
+
+
+def _html_tabel(isi):
+    """`isi` = daftar (judul, nomor) atau None (baris tanpa judul)."""
+    html = _html_profil_multi([p for p in isi if p is not None] or
+                              [("Pengisi", 999)])
+    awal = html.index("<table>") + len("<table>")
+    akhir = html.index("</table>")
+    baris_valid = html[awal:akhir].split("</tr>")
+    baris_valid = [b + "</tr>" for b in baris_valid if b]
+    if all(p is None for p in isi):
+        baris_valid = []
+    keluar, i = [], 0
+    for p in isi:
+        if p is None:
+            keluar.append(_BARIS_TANPA_JUDUL)
+        else:
+            keluar.append(baris_valid[i])
+            i += 1
+    return html[:awal] + "".join(keluar) + html[akhir:]
+
+
+class _FakeMoreHabisSetelah(_FakeMorePaging):
+    """Tombol aktif untuk `n` klik pertama, lalu nonaktif."""
+
+    def __init__(self, n):
+        super().__init__(tampil=True)
+        self._n = n
+
+    async def click(self):
+        await super().click()
+        if self.klik_dipanggil >= self._n:
+            self._disabled = True
+
+
+A, B, C, D, E = (("Judul A", 1), ("Judul B", 2), ("Judul C", 3),
+                 ("Judul D", 4), ("Judul E", 5))
+_DOM_KUMULATIF = [
+    [A, None, B],
+    [A, None, B, C, None, D],
+    [A, None, B, C, None, D, E],
+]
+_DOM_DIGANTI = [
+    [A, None, B],
+    [C, None, D],
+    [E],
+]
+
+
+def _jalankan_dom(monkeypatch, urutan):
+    page = _FakePageList(daftar_html=[_html_tabel(x) for x in urutan],
+                         more=_FakeMoreHabisSetelah(len(urutan) - 1))
+    envelope, _ = asyncio.run(_jalankan_listing(monkeypatch, page))
+    return envelope
+
+
+@pytest.mark.parametrize("urutan", [_DOM_KUMULATIF, _DOM_DIGANTI],
+                         ids=["kumulatif", "diganti"])
+def test_failures_daftar_tercatat_sekali_per_posisi(monkeypatch, urutan):
+    """Baris tanpa judul dicatat SEKALI pada posisi globalnya, dengan
+    phase "daftar"; records_failed = jumlah baris tanpa judul unik."""
+    envelope = _jalankan_dom(monkeypatch, urutan)
+
+    gagal = envelope["data"]["failures"]
+    assert [(f["index"], f["reason"], f["phase"]) for f in gagal] == [
+        (1, "missing_title", "daftar"), (4, "missing_title", "daftar")]
+    assert envelope["records_failed"] == 2
+    assert envelope["records_fetched"] == 5
+    assert envelope["status"] == "SUCCESS"
+
+
+def test_failures_daftar_sama_untuk_dom_kumulatif_dan_diganti(monkeypatch):
+    """Envelope (selain waktu/run_id) identik untuk kedua bentuk DOM;
+    baris valid yang diambil juga sama."""
+    def inti(env):
+        return (env["status"], env["records_fetched"],
+                env["records_failed"], env["error_message"],
+                [r["title"] for r in env["data"]["rows"]],
+                env["data"]["failures"])
+
+    assert inti(_jalankan_dom(monkeypatch, _DOM_KUMULATIF)) == \
+        inti(_jalankan_dom(monkeypatch, _DOM_DIGANTI))
+
+
+@pytest.mark.parametrize("sebelum, baru, basis, harap", [
+    ([], ["A"], 0, 0),                       # tabel pertama
+    (["A", None], ["A", None, "B"], 0, 0),   # kumulatif
+    (["A", None], ["B", None], 0, 2),        # diganti
+    (["B"], ["C"], 2, 3),                    # diganti, basis bergeser
+    (["A", "B"], ["A"], 0, 2),               # lebih pendek -> diganti
+])
+def test_basis_tabel_berikutnya(sebelum, baru, basis, harap):
+    assert _scrape_mod.basis_tabel_berikutnya(sebelum, baru, basis) == harap
+
+
+def test_batch_parse_error_index_posisi_berikutnya(monkeypatch):
+    """Parse batch kedua gagal: index = posisi global berikutnya yang
+    belum terbaca (jumlah baris tabel pertama), phase "daftar"."""
+    asli = _scrape_mod.parse_profile_html
+    panggilan = {"n": 0}
+
+    def parse_kedua_gagal(html):
+        panggilan["n"] += 1
+        if panggilan["n"] == 2:
+            raise ValueError("rusak")
+        return asli(html)
+
+    monkeypatch.setattr(_scrape_mod, "parse_profile_html", parse_kedua_gagal)
+    envelope = _jalankan_dom(monkeypatch, [[A, None, B], [C]])
+
+    gagal = envelope["data"]["failures"]
+    assert [(f["index"], f["reason"], f["phase"]) for f in gagal] == [
+        (1, "missing_title", "daftar"), (3, "batch_parse_error", "daftar")]
+
+
+def test_failures_detail_berfase_detail_index_tetap(monkeypatch):
+    """Failure detail mendapat phase "detail"; index tetap posisi di
+    data.rows."""
+    page = _FakePageIncremental(
+        daftar_html=[_html_profil_multi([("Judul Satu", 1),
+                                         ("Judul Dua", 2)])],
+        paket_detail=[(200, _HTML_DETAIL_OK), (404, "")],
+    )
+    envelope, _ = asyncio.run(_jalankan_scrape_incremental(monkeypatch, page))
+
+    gagal = envelope["data"]["failures"]
+    assert [(f["index"], f["reason"], f["phase"]) for f in gagal] == [
+        (1, "detail_fetch_error", "detail")]

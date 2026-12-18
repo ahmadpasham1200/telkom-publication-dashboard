@@ -39,13 +39,22 @@ Exit code (main() mengembalikan int)
           GAGAL).
     2   = gagal membaca daftar (file tidak ada / kolom scholar_id
           tidak ada).
+    4   = cooldown aktif: HTTP 429 / blokir tercatat kurang dari
+          --cooldown-jam jam lalu (default 168). Pesan menyebut sisa
+          waktu cooldown.
+    5   = database tidak siap (pemeriksaan awal gagal).
     130 = KeyboardInterrupt; ringkasan tetap dicetak.
+
+Kode 4/5 diperiksa sekali di awal batch (sebelum Excel/progress
+disentuh) dan diulang sebelum tiap dosen. Bila muncul di tengah
+batch, batch berhenti penuh; dosen itu TIDAK dicatat di progress
+(bukan GAGAL_SCRAPE) dan kolom status roster-nya tidak diubah.
 
 Exit code run_pipeline yang dibaca: 0 -> OK_RAW (default) atau OK
 (--load-core), 1 -> GAGAL_LOAD, 2 -> GAGAL_SCRAPE, 3 -> GAGAL_SCRAPE
 (HTTP 429 rate limit; batch BERHENTI PENUH setelah dosen itu -
-dosen berikutnya tidak dipanggil, jeda antar dosen dilewati).
-Exit code 130
+dosen berikutnya tidak dipanggil, jeda antar dosen dilewati),
+4/5 -> batch berhenti tanpa record (lihat di atas). Exit code 130
 berarti interupsi: batch berhenti
 rapi TANPA menulis record untuk dosen itu. Exception tak terduga
 yang bocor dari run_pipeline.main -> GAGAL. SystemExit (dilempar
@@ -140,6 +149,21 @@ _PETA_STATUS = {
     2: STATUS_GAGAL_SCRAPE,
     3: STATUS_GAGAL_SCRAPE,  # 3 = HTTP 429 rate limit
 }
+
+# Exit code pemeriksaan awal (4 = cooldown aktif, 5 = database tidak
+# siap) SENGAJA tidak dipetakan di atas: keduanya berarti dosen itu
+# belum diproses sama sekali (browser tidak dibuka), jadi loop main()
+# menghentikan seluruh batch tanpa menulis progress maupun roster.
+def _sensor(exc, url):
+    """Teks exception tanpa URL utuh / password --url (lihat
+    sensor_rahasia di loader)."""
+    return run_pipeline.sensor_rahasia(exc, url)
+
+
+KODE_PRAPEMERIKSAAN = frozenset({
+    run_pipeline.EXIT_COOLDOWN,
+    run_pipeline.EXIT_DB_TIDAK_SIAP,
+})
 
 
 def _status_dari_exit(exit_code, raw_only):
@@ -381,7 +405,7 @@ def pastikan_kolom_status(path, url=None):
             except Exception as exc:
                 print("  (peringatan) Tidak bisa membaca status RAW "
                       "terbaru; status dosen ber-ID tidak diubah: {}: {}"
-                      .format(type(exc).__name__, exc))
+                      .format(type(exc).__name__, _sensor(exc, url)))
 
         for r_idx in range(2, ws.max_row + 1):
             sid = _teks_nilai(ws.cell(row=r_idx, column=idx_scholar).value)
@@ -678,7 +702,15 @@ def parse_args(argv=None):
             "      batch JUGA BERHENTI PENUH bila ada dosen kena rate\n"
             "      limit HTTP 429 (exit code anak 3): dosen berikutnya\n"
             "      tidak dipanggil dan jeda antar dosen dilewati\n"
-            "  2   gagal membaca daftar (file / kolom scholar_id)\n"
+            "  2   gagal membaca daftar (file / kolom scholar_id), atau\n"
+            "      --tanpa-detail dipakai padahal ada kandidat berstatus\n"
+            "      'sudah' (ditolak sebelum scraping apa pun)\n"
+            "  4   cooldown aktif: HTTP 429 / blokir tercatat kurang dari\n"
+            "      --cooldown-jam jam lalu (pesan menyebut sisa waktunya)\n"
+            "  5   database tidak siap (pemeriksaan awal gagal)\n"
+            "      Kode 4/5 diperiksa di awal batch dan sebelum tiap\n"
+            "      dosen; batch berhenti penuh tanpa menulis progress\n"
+            "      maupun kolom status roster untuk dosen itu\n"
             "  130 dihentikan pengguna (Ctrl+C)\n"
             "\n"
             "Contoh:\n"
@@ -735,8 +767,15 @@ def parse_args(argv=None):
     p.add_argument("--tampil", type=int, default=None,
                    help="[diteruskan] Jumlah baris tabel yang dicetak "
                         "run_pipeline per dosen (default 0 = tidak mencetak)")
+    p.add_argument("--tanpa-detail", action="store_true",
+                   help="[diteruskan] Hanya halaman daftar; kolom "
+                        "detail_* kosong. HANYA untuk dosen berstatus "
+                        "'belum': bila ada kandidat berstatus 'sudah' "
+                        "(jalur incremental), batch ditolak (exit 2)")
     p.add_argument("--url", default=None,
-                   help="[diteruskan] URL koneksi PostgreSQL lengkap")
+                   help="[diteruskan] URL koneksi PostgreSQL lengkap; "
+                        "dipakai untuk SEMUA operasi database batch dan "
+                        "tiap dosen (password tidak pernah dicetak)")
     p.add_argument("--echo-sql", action="store_true",
                    help="[diteruskan] Cetak SQL yang dijalankan")
     p.add_argument("--raw-only", action="store_true", default=True,
@@ -745,6 +784,14 @@ def parse_args(argv=None):
     p.add_argument("--load-core", dest="raw_only", action="store_false",
                    help="[diteruskan] Kebalikan --raw-only: lanjutkan "
                         "transformasi/loading ke staging/core (mode lama)")
+    p.add_argument("--cooldown-jam", type=run_pipeline._jam_nonnegatif,
+                   default=run_pipeline.COOLDOWN_JAM_DEFAULT,
+                   help="[diteruskan] Jangan scraping bila HTTP 429 / "
+                        "blokir tercatat kurang dari N jam lalu; 0 = "
+                        "nonaktif (default %(default)s = 7 hari)")
+    p.add_argument("--paksa", action="store_true",
+                   help="[diteruskan] Lewati pemeriksaan cooldown (TIDAK "
+                        "disarankan; pemeriksaan database tetap jalan)")
     return p.parse_args(argv)
 
 
@@ -770,6 +817,8 @@ def _argv_run_pipeline(args, uid: str) -> list:
     argv = ["--id={}".format(uid), "--diam"]
     if args.headed:
         argv.append("--headed")
+    if getattr(args, "tanpa_detail", False):
+        argv.append("--tanpa-detail")
     if args.batch is not None:
         argv.append("--batch={}".format(args.batch))
     argv.append("--tampil={}".format(
@@ -791,6 +840,10 @@ def _argv_run_pipeline(args, uid: str) -> list:
         argv.append("--raw-only")
     else:
         argv.append("--load-core")
+    # Cooldown juga dinyatakan eksplisit; --paksa hanya bila diminta.
+    argv.append("--cooldown-jam={}".format(args.cooldown_jam))
+    if args.paksa:
+        argv.append("--paksa")
     return argv
 
 
@@ -813,9 +866,15 @@ def _proses_incremental(args, uid, baris_referensi):
          TAHAP 2 run_pipeline (raw-only default; koneksi core
          hanya dibuka bila --load-core).
 
-    Kolom `status` roster TIDAK PERNAH diubah di jalur ini (tetap
-    "sudah" walau run fatal/429); yang diperbarui hanya kolom
-    `pemeriksaan`: berhasil / parsial / gagal.
+    Kolom roster yang diperbarui jalur ini:
+      - `pemeriksaan`: berhasil (SUCCESS) / parsial (PARTIAL_SUCCESS)
+        / gagal (run fatal, 429, gagal membaca judul tersimpan, atau
+        gagal load);
+      - `Status Scraping`: tetap "Sudah" HANYA bila run SUCCESS;
+        selain itu (parsial, fatal, 429, gagal judul, gagal load)
+        menjadi "Belum", sehingga run berikutnya memakai jalur penuh.
+    Bila pemeriksaan awal gagal (exit 4/5), tidak ada kolom yang
+    diubah (lihat paragraf terakhir).
 
     Kembalikan (status, exit_code_simpan, pesan_rate_limit) yang
     kompatibel dengan ekor penulisan record loop main();
@@ -827,7 +886,19 @@ def _proses_incremental(args, uid, baris_referensi):
     tersimpan TIDAK pernah dilanjutkan scraping: tanpa himpunan
     judul lama, scraper bisa mengambil ulang detail publikasi
     lama - jadi langsung GAGAL_SCRAPE + pemeriksaan "gagal".
+
+    Jalur ini memanggil scrape_scholar LANGSUNG (bukan lewat
+    run_pipeline.main), jadi pemeriksaan awal (database + cooldown)
+    dijalankan di sini juga, sebelum apa pun. Bila gagal, nilai balik
+    (None, 4 atau 5, "") dan TIDAK ada yang ditulis: progress maupun
+    roster dibiarkan; loop main() menghentikan seluruh batch.
     """
+    # ---------- 0: pemeriksaan awal (database + cooldown) ----------
+    kode_periksa = run_pipeline.periksa_sebelum_scrape(
+        cooldown_jam=args.cooldown_jam, paksa=args.paksa, url=args.url)
+    if kode_periksa is not None:
+        return (None, kode_periksa, "")
+
     # ---------- 1 & 2: impor lazy + judul tersimpan ----------
     try:
         from src.ingestion.scrape_scholar_playwright import (
@@ -837,7 +908,8 @@ def _proses_incremental(args, uid, baris_referensi):
         judul_set = {normalisasi_judul(j) for j in judul_raw}
     except Exception as exc:
         print("  (peringatan) Tidak bisa membaca judul tersimpan untuk "
-              "{}: {}: {}".format(uid, type(exc).__name__, exc))
+              "{}: {}: {}".format(uid, type(exc).__name__,
+                                  _sensor(exc, args.url)))
         print("  Jalur incremental dibatalkan (tanpa himpunan judul "
               "lama, scraping penuh berisiko mengambil ulang detail "
               "publikasi lama).")
@@ -868,12 +940,13 @@ def _proses_incremental(args, uid, baris_referensi):
             conn=conn_core,
             raw_only=args.raw_only,
             baris_referensi=baris_referensi,
+            url=args.url,  # target tunggal: raw dan core ke DB yang sama
         )
     except Exception as exc:
         # LoaderError maupun kesalahan tak terduga: sama seperti
         # run_pipeline, keduanya berarti GAGAL_LOAD (exit 1).
         print("  GAGAL load (incremental): {}: {}".format(
-            type(exc).__name__, exc))
+            type(exc).__name__, _sensor(exc, args.url)))
         ubah_status_excel(args.file, uid, pemeriksaan="gagal")
         ubah_status_excel(args.file, uid, status="Belum")
         return (STATUS_GAGAL_LOAD, 1, "")
@@ -980,10 +1053,26 @@ def main(argv=None):
     print("  Progress   : {}".format(args.progress))
     print("  Jeda       : {} detik".format(args.jeda))
     print("  Mulai      : baris data ke-{}".format(args.mulai))
+    # Target tunggal SEMUA operasi database batch dan tiap dosen
+    # (--url diteruskan ke anak). Tanpa user, password, atau URL utuh.
+    print("  " + run_pipeline.teks_target_db(url=args.url))
     print("  Mode       : {}".format(
         "lanjut (lewati yang sudah terminal)" if args.lanjut and not args.ulang
         else "ulang (paksa semua)" if args.ulang
         else "dari awal"))
+
+    # ---------- 0a. PEMERIKSAAN AWAL (database + cooldown) ----------
+    # Sekali di awal, SEBELUM Excel atau progress disentuh: database
+    # tidak siap (5) atau cooldown aktif (4) -> batch tidak dimulai.
+    # Pemeriksaan yang sama diulang per dosen (di run_pipeline.main
+    # dan _proses_incremental), sehingga 429/blokir yang tercatat di
+    # tengah batch menghentikan dosen berikutnya.
+    kode_periksa = run_pipeline.periksa_sebelum_scrape(
+        cooldown_jam=args.cooldown_jam, paksa=args.paksa, url=args.url)
+    if kode_periksa is not None:
+        print("  Batch tidak dimulai (exit {}). Excel roster dan file "
+              "progress tidak diubah.".format(kode_periksa))
+        return kode_periksa
 
     # ---------- 0. INISIALISASI KOLOM STATUS ROSTER ----------
     # Kolom `status`/`pemeriksaan` dibuat (bila belum ada) SEBELUM
@@ -1055,6 +1144,28 @@ def main(argv=None):
                 continue
         kandidat.append(r)
 
+    # --tanpa-detail hanya sah untuk scrape penuh (dosen "belum").
+    # Di jalur incremental (dosen "sudah"), publikasi baru akan
+    # tersimpan tanpa detail untuk selamanya: run incremental
+    # berikutnya menganggap judulnya sudah ada dan tidak membuka
+    # detailnya lagi. Karena itu batch DITOLAK sebelum scraping apa
+    # pun bila satu saja kandidat berstatus "sudah".
+    if getattr(args, "tanpa_detail", False):
+        n_incremental = sum(
+            1 for r in kandidat
+            if (r.get("status") or "").strip().lower() == "sudah")
+        if n_incremental:
+            sys.stdout.flush()
+            print("DITOLAK: --tanpa-detail tidak boleh dipakai untuk "
+                  "dosen berstatus 'sudah' (jalur incremental): {} "
+                  "kandidat. Publikasi baru akan tersimpan tanpa detail "
+                  "selamanya karena run incremental berikutnya "
+                  "menganggapnya sudah ada. Jalankan tanpa --tanpa-detail, "
+                  "atau batasi daftar ke dosen berstatus 'belum'. Tidak "
+                  "ada dosen yang di-scrape.".format(n_incremental),
+                  file=sys.stderr)
+            return 2
+
     print("  Akan diproses: {}".format(len(kandidat)))
     if dilewati_lanjut:
         print("  Dilewati (--lanjut): {}".format(dilewati_lanjut))
@@ -1070,6 +1181,11 @@ def main(argv=None):
     berhenti_rate_limit = False
     uid_rate_limit = None
     pesan_rate_limit = ""
+    # Exit 4 (cooldown) / 5 (database tidak siap) dari pemeriksaan
+    # awal per dosen: batch berhenti SEBELUM record dosen itu ditulis;
+    # tidak ada GAGAL_SCRAPE dan roster tidak diubah, karena dosen itu
+    # memang belum diproses.
+    berhenti_prapemeriksaan = None
     n = len(kandidat)
 
     try:
@@ -1087,6 +1203,10 @@ def main(argv=None):
                 try:
                     status, exit_code_simpan, pesan_rl = \
                         _proses_incremental(args, uid, daftar)
+                    if exit_code_simpan in KODE_PRAPEMERIKSAAN:
+                        berhenti_prapemeriksaan = exit_code_simpan
+                        dipanggil.pop()
+                        break
                     if exit_code_simpan == 3:
                         # RATE_LIMITED: batch berhenti penuh.
                         berhenti_rate_limit = True
@@ -1121,7 +1241,7 @@ def main(argv=None):
                     status = STATUS_GAGAL
                     exit_code_simpan = ""
                     print("  GAGAL tak terduga: {}: {}".format(
-                        type(exc).__name__, exc))
+                        type(exc).__name__, _sensor(exc, args.url)))
             else:
                 # ---------- jalur AWAL (perilaku lama) ----------
                 argv_anak = _argv_run_pipeline(args, uid)
@@ -1148,6 +1268,10 @@ def main(argv=None):
                         # Sama seperti KeyboardInterrupt: ini permintaan
                         # berhenti, bukan kegagalan satu dosen.
                         terputus = True
+                        break
+                    if exc.code in KODE_PRAPEMERIKSAAN:
+                        berhenti_prapemeriksaan = exc.code
+                        dipanggil.pop()
                         break
                     if isinstance(exc.code, int):
                         # Kode keluaran angka -> perlakukan seperti
@@ -1179,11 +1303,17 @@ def main(argv=None):
                     status = STATUS_GAGAL
                     exit_code_simpan = ""
                     print("  GAGAL tak terduga: {}: {}".format(
-                        type(exc).__name__, exc))
+                        type(exc).__name__, _sensor(exc, args.url)))
                 else:
                     if exit_code == 130:
                         # run_pipeline menangkap KeyboardInterrupt sendiri.
                         terputus = True
+                        break
+                    if exit_code in KODE_PRAPEMERIKSAAN:
+                        # Pemeriksaan awal anak gagal: browser tidak
+                        # dibuka, dosen ini belum diproses.
+                        berhenti_prapemeriksaan = exit_code
+                        dipanggil.pop()
                         break
                     status = _status_dari_exit(exit_code, args.raw_only)
                     exit_code_simpan = exit_code
@@ -1212,7 +1342,8 @@ def main(argv=None):
                     except Exception as exc:
                         print("  (peringatan) Tidak bisa memperbarui "
                               "Status Scraping untuk {}: {}: {}".format(
-                                  uid, type(exc).__name__, exc))
+                                  uid, type(exc).__name__,
+                                  _sensor(exc, args.url)))
 
             record = {
                 "scholar_id": uid,
@@ -1268,7 +1399,7 @@ def main(argv=None):
         except Exception as exc:
             print("  (peringatan) Tidak bisa membaca "
                   "raw.scholar_scrape_result: {}: {}".format(
-                      type(exc).__name__, exc))
+                      type(exc).__name__, _sensor(exc, args.url)))
             print("           Ringkasan LOADED/SKIPPED dilewati.")
         else:
             if db:
@@ -1310,6 +1441,17 @@ def main(argv=None):
         print("  Dihentikan pengguna. Ringkasan di atas tetap valid; "
               "jalankan lagi dengan --lanjut untuk melanjutkan.")
         return 130
+
+    if berhenti_prapemeriksaan is not None:
+        print()
+        print("  Batch dihentikan oleh pemeriksaan awal (exit {}: {}). "
+              "Dosen yang belum diproses tidak dicatat di progress dan "
+              "status rosternya tidak diubah.".format(
+                  berhenti_prapemeriksaan,
+                  "cooldown aktif" if berhenti_prapemeriksaan
+                  == run_pipeline.EXIT_COOLDOWN
+                  else "database tidak siap"))
+        return berhenti_prapemeriksaan
 
     if berhenti_rate_limit:
         # HTTP 429: ringkasan tetap dicetak (sudah di atas), lalu

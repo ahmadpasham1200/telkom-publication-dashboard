@@ -93,9 +93,9 @@ Loader menggunakan tabel yang sudah tersedia, bukan membuatnya sendiri. Minta pe
 
 Compose memasang `sql/ddl/` ke direktori inisialisasi PostgreSQL dan menggunakan named volume `pg_data`. SQL inisialisasi dijalankan pada volume kosong, bukan otomatis setiap file SQL ditambahkan. Jangan menghapus volume untuk memperbarui skema. Port host Compose ditetapkan `5432`; mengubah `POSTGRES_PORT` aplikasi saja tidak mengubah pemetaan port container. Pengguna bootstrap Compose juga tidak otomatis menjadi role ETL dengan hak terbatas.
 
-### 3.3 Batasan opsi koneksi
+### 3.3 Target database dan opsi koneksi
 
-Parser menyediakan `--url` dan `--echo-sql`, tetapi runner tidak meneruskannya ke writer RAW yang membuka `connect()` sendiri. Pada mode RAW, penulisan tetap menggunakan `.env`/environment. Pada mode lanjutan, `--url` dapat mengubah koneksi CORE sehingga target RAW dan CORE berpotensi berbeda. Untuk panduan ini, gunakan konfigurasi environment dan jangan memakai opsi tersebut. Log SQL juga dapat memuat parameter data; jangan membagikannya tanpa pemeriksaan.
+**Target database tunggal:** bila `--url` diberikan, SEMUA operasi database run memakai target itu: pemeriksaan awal, riwayat cooldown, penulis RAW, loader STAGING/CORE, dan pada batch juga status roster, judul tersimpan (jalur incremental), statistik, serta setiap dosen (diteruskan ke anak). Tanpa `--url`, semuanya memakai konfigurasi `.env`/environment. Setiap run mencetak `Target database: <nama_db> di <host>:<port>` (batch mencetaknya sekali di awal, lalu tiap dosen mencetaknya lagi) supaya target dapat diperiksa sebelum scraping. User, password, dan URL utuh tidak pernah dicetak; password `--url` juga disensor dari pesan galat. `--echo-sql` dapat memuat parameter data pada log; jangan membagikannya tanpa pemeriksaan.
 
 ## 4. Struktur input dan penggunaan scholar_id
 
@@ -103,7 +103,7 @@ Parser menyediakan `--url` dan `--echo-sql`, tetapi runner tidak meneruskannya k
 
 Pada alamat profil dengan parameter `user`, ambil **nilai parameter tersebut**, bukan URL lengkap. Contoh konseptual `...?user=SCHOLAR_ID_ANDA` berarti inputnya `SCHOLAR_ID_ANDA`. Teks ini adalah placeholder: ganti dengan ID profil yang benar sebelum menjalankan perintah.
 
-Selalu berikan `--id` secara eksplisit karena runner memiliki ID bawaan. CLI menerima string ID; jangan menganggapnya memeriksa identitas pemilik atau kebenaran profil secara lengkap. Identitas input juga disimpan agar run gagal tetap dapat ditelusuri.
+`--id` wajib; runner tidak memiliki ID bawaan dan berhenti dengan kesalahan argumen (exit 2) bila `--id` tidak diberikan. CLI menerima string ID; jangan menganggapnya memeriksa identitas pemilik atau kebenaran profil secara lengkap. Identitas input juga disimpan agar run gagal tetap dapat ditelusuri.
 
 Untuk ID yang diawali tanda minus, gunakan bentuk `--id=ID_PROFIL_ANDA` agar argparse tidak membacanya sebagai opsi baru.
 
@@ -156,7 +156,7 @@ python -m src.pipeline.run_pipeline --id SCHOLAR_ID_ANDA --referensi-dosen "data
 
 | Opsi satu profil | Fungsi dan default |
 |---|---|
-| `--id` | ID profil; isi eksplisit. |
+| `--id` | Wajib: ID profil. |
 | `--headed` | Browser terlihat; default tidak terlihat. |
 | `--tanpa-detail` | Lewati fase detail; default fase detail aktif. |
 | `--batch` | Batas putaran daftar; default 60. Lihat penjelasan penghitungan di bawah. |
@@ -165,10 +165,12 @@ python -m src.pipeline.run_pipeline --id SCHOLAR_ID_ANDA --referensi-dosen "data
 | `--referensi-dosen` | Excel referensi identitas; default `data/dosen/Data dosen.xlsx`. |
 | `--raw-only` | Menegaskan mode default RAW. |
 | `--load-core` | Mengaktifkan pemrosesan lanjutan; jangan dipakai dalam alur utama ini. |
-| `--url`, `--echo-sql` | Ada pada CLI; batasan dan risiko dijelaskan pada bagian 3.3. |
+| `--url`, `--echo-sql` | `--url` menjadi target tunggal semua operasi database; lihat bagian 3.3. |
+| `--cooldown-jam` | Jendela cooldown setelah pembatasan akses tercatat; default 168 jam (7 hari), 0 = nonaktif. Lihat bagian 10.4. |
+| `--paksa` | Melewati cooldown dengan peringatan; pemeriksaan database tetap berjalan. Tidak disarankan. |
 | `-h`, `--help` | Membaca bantuan tanpa menjalankan `main()` sampai scraping. |
 
-**Arti teknis `--batch`:** teks bantuan menyebut batas klik "Tampilkan lainnya", tetapi implementasi menetapkan `batches=1` setelah halaman awal lalu mengulang selama `batches < max_batches`. Jadi halaman awal sudah dihitung; nilai 1 tidak melakukan klik tambahan. Opsi ini bukan jumlah dosen atau jumlah publikasi. Gunakan bilangan bulat positif. Mencapai batas menandai hasil parsial secara konservatif, bahkan jika publikasi yang tersedia kebetulan sudah termuat.
+**Arti teknis `--batch`:** teks bantuan menyebut batas klik "Tampilkan lainnya", tetapi implementasi menetapkan `batches=1` setelah halaman awal lalu mengulang selama `batches < max_batches`. Jadi halaman awal sudah dihitung; nilai 1 tidak melakukan klik tambahan. Opsi ini bukan jumlah dosen atau jumlah publikasi. Gunakan bilangan bulat positif. Saat batas tercapai, runner memeriksa tombol "Tampilkan lainnya" sekali lagi tanpa mengkliknya: hasil ditandai parsial hanya bila tombol masih tampil dan aktif, atau keadaannya tidak bisa dibaca. Bila tombol sudah tidak tampil atau nonaktif, daftar dianggap lengkap.
 
 ## 6. Menjalankan scraping batch
 
@@ -199,18 +201,20 @@ Nilai jeda pada contoh bukan jaminan akses diterima. Selalu berhenti bila layana
 | `--lanjut` | Melewati ID dengan status terminal pada progress. |
 | `--ulang` | Mengabaikan filter terminal `--lanjut`; filter `--mulai` tetap berlaku. |
 | `--mulai` | Baris data ke-N, 1-based; default 1. Bukan nomor header Excel. Nilai di bawah 1 dikoreksi menjadi 1. |
-| `--jeda` | Jeda antarprofil, default 8 detik; nilai negatif dikoreksi menjadi 0. Jangan memakai 0 untuk mempercepat akses berlebihan. |
+| `--jeda` | Jeda antarprofil, default 180 detik; nilai negatif dikoreksi menjadi 0. Jangan memakai 0 untuk mempercepat akses berlebihan. |
 | `--progress` | Default `data dosen/progress_batch.csv`. Gunakan lokasi yang dapat ditulis dan jangan menimpa catatan yang masih diperlukan. |
 | `--headed` | Diteruskan ke runner satu profil. |
 | `--batch` | Diteruskan sebagai batas putaran daftar per profil; jika tidak diisi, memakai default runner 60. |
 | `--tampil` | Baris tabel per profil; default batch 0. |
+| `--tanpa-detail` | Diteruskan ke tiap profil; hanya untuk dosen berstatus `belum`. Ada kandidat `sudah` = ditolak dengan exit 2 sebelum scraping. |
 | `--diam` | Diterima, tetapi batch selalu meneruskan mode diam. |
 | `--raw-only` | Mode default, diteruskan eksplisit. |
 | `--load-core` | Opsi lanjutan di luar ruang lingkup. |
-| `--url`, `--echo-sql` | Diteruskan, dengan batasan koneksi RAW pada bagian 3.3. |
+| `--url`, `--echo-sql` | Diteruskan; `--url` menjadi target tunggal batch dan tiap profil (bagian 3.3). |
+| `--cooldown-jam`, `--paksa` | Dipakai pada pemeriksaan awal batch dan diteruskan ke tiap profil; default 168 jam. Lihat bagian 10.4. |
 | `-h`, `--help` | Menampilkan bantuan. |
 
-Batch tidak menyediakan `--tanpa-detail` atau `--referensi-dosen` sebagai opsi tersendiri. Jangan menyalin semua opsi satu profil ke perintah batch.
+`--tanpa-detail` di batch hanya untuk dosen berstatus `belum` (scrape penuh) dan diteruskan ke tiap profil; kolom `detail_*` hasilnya kosong. Bila ada satu saja kandidat berstatus `sudah` (jalur incremental), batch ditolak dengan exit 2 sebelum scraping apa pun, karena publikasi baru akan tersimpan tanpa detail selamanya: run incremental berikutnya menganggap judulnya sudah ada. Batch tidak menyediakan `--referensi-dosen` sebagai opsi tersendiri; file `--file` selalu dipakai sebagai referensi. Jangan menyalin semua opsi satu profil ke perintah batch.
 
 ### 6.2 Progress, melanjutkan, dan mengulang
 
@@ -224,20 +228,26 @@ Untuk satu profil yang perlu diperiksa ulang, lebih terarah menjalankan perintah
 
 ### 7.1 Diagram utama yang dapat diedit
 
-Diagram berikut menggambarkan default RAW. Kotak persiapan manual adalah tanggung jawab operator, bukan guard otomatis sebelum browser. Kegagalan scraping yang menghasilkan envelope tetap menuju percobaan penyimpanan; kegagalan sebelum envelope tidak demikian.
+Diagram berikut menggambarkan default RAW. Kotak persiapan manual adalah tanggung jawab operator. Pemeriksaan awal (database siap dan cooldown, bagian 10.4) adalah guard otomatis sebelum browser dibuka: di awal batch dan sebelum tiap profil. Kegagalan scraping yang menghasilkan envelope tetap menuju percobaan penyimpanan; kegagalan sebelum envelope tidak demikian.
 
 ```mermaid
 flowchart TD
     Prep["Operator: periksa environment, target PostgreSQL dan DDL"] --> Mode{"Jenis input"}
     Mode -->|Satu profil| Single["run_pipeline.parse_args: ID dan referensi opsional"]
-    Mode -->|Batch| Batch["run_batch: parse_args, baca_daftar, baca_progress"]
-    Batch --> Excel{"Workbook dan header dapat dibaca?"}
+    Mode -->|Batch| Batch["run_batch.parse_args"]
+    Batch --> BatchPre{"Pemeriksaan awal batch: database siap dan tidak dalam cooldown?"}
+    BatchPre -->|Tidak| BatchPreFail["exit 4 (cooldown) atau 5 (database); tanpa scraping"]
+    BatchPre -->|Ya| Excel{"baca_daftar dan baca_progress: workbook dan header dapat dibaca?"}
     Excel -->|Tidak| BatchFail["Laporkan gagal membaca daftar; exit 2"]
     Excel -->|Ya| Filter["Catat tanpa ID sebagai DILEWATI; filter mulai dan lanjut"]
-    Filter --> Next{"Ada kandidat berikutnya?"}
+    Filter --> NoDetail{"--tanpa-detail dan ada kandidat berstatus sudah?"}
+    NoDetail -->|Ya| NoDetailFail["Tolak batch sebelum scraping; exit 2"]
+    NoDetail -->|Tidak| Next{"Ada kandidat berikutnya?"}
     Next -->|Tidak| BatchReport["Ringkasan batch; baca RAW tambahan bila ada sukses"]
     Next -->|Ya| Single
-    Single --> Ref["_baca_referensi: gagal referensi menonaktifkan verifikasi"]
+    Single --> Pre{"Pemeriksaan awal: database siap dan tidak dalam cooldown?"}
+    Pre -->|Tidak| PreFail["exit 4 atau 5; browser tidak dibuka; batch berhenti penuh"]
+    Pre -->|Ya| Ref["_baca_referensi: gagal referensi menonaktifkan verifikasi"]
     Ref --> List["scrape_scholar: buka profil, parse daftar dan paging"]
     List --> Has{"Ada baris publikasi?"}
     Has -->|Tidak, fungsi kembali| Fatal["Envelope fatal: BLOCKED, TIMEOUT, PARSING_ERROR atau NO_DATA"]
@@ -247,7 +257,7 @@ flowchart TD
     Fetch --> Outcome{"Hasil detail"}
     Outcome -->|Berhasil| Merge["Gabungkan detail; lanjut publikasi berikutnya"]
     Outcome -->|Timeout atau error biasa| Partial["Catat failure dan parsial; lanjut bila memungkinkan"]
-    Outcome -->|HTTP 429 atau blokir| Stop["Hentikan fase detail tanpa retry; pertahankan daftar"]
+    Outcome -->|HTTP 429, HTTP 403 atau blokir| Stop["Hentikan fase detail tanpa retry; pertahankan daftar"]
     Outcome -->|URL tidak tersedia| Missing["Catat failure; tidak otomatis menetapkan parsial"]
     Merge --> Pack
     Partial --> Pack
@@ -257,7 +267,7 @@ flowchart TD
     Pack --> Load["load_scholar_run: validasi envelope dan ID; susun record penulis"]
     List -.->|Exception keluar sebelum envelope| NoEnvelope["Runner laporkan gagal scrape; tanpa penulisan RAW"]
     Fetch -.->|Exception keluar sebelum envelope| NoEnvelope
-    Load --> Conn["connect dan build_engine: baca konfigurasi, buka koneksi RAW"]
+    Load --> Conn["connect dan build_engine: target --url atau konfigurasi, buka koneksi RAW"]
     Conn --> Tx["Transaksi RAW: raw.scholar_scrape_result"]
     Tx --> Structured{"data dan result_id tersedia?"}
     Structured -->|Ya| Tables["raw.scholar_author; raw.scholar_publication; raw.scholar_publication_author"]
@@ -426,22 +436,23 @@ Jumlah record penulis bukan jumlah orang unik. Simpan interpretasi hasil bersama
 |---|---|
 | `SUCCESS` | Ada data dan tidak ada penanda proses parsial; tidak menjamin seluruh field lengkap. |
 | `PARTIAL_SUCCESS` | Ada data dengan penanda parsial, misalnya batas putaran tercapai, paging bermasalah, atau kegagalan detail. |
-| `BLOCKED` | Tidak ada baris data dan terdeteksi CAPTCHA/unusual traffic atau redirect halaman blokir. |
-| `TIMEOUT` | Tidak ada data dengan penanda gangguan navigasi/jaringan; juga dipakai untuk HTTP awal >=400, termasuk 429 yang benar-benar diamati. Baca pesan spesifiknya. |
-| `PARSING_ERROR` | Tanpa data dan ada kegagalan parsing yang diklasifikasikan demikian. |
-| `NO_DATA` | Tanpa baris data dan tidak masuk prioritas fatal lainnya; bukan bukti pasti bahwa profil tidak memiliki publikasi. |
+| `BLOCKED` | Tidak ada baris data dan terdeteksi CAPTCHA/unusual traffic, penanda struktural halaman blokir (iframe/elemen reCAPTCHA, form captcha atau `/sorry/`), redirect halaman blokir, atau HTTP 403 pada navigasi awal. |
+| `TIMEOUT` | Tidak ada data dengan penanda gangguan navigasi/jaringan; juga dipakai untuk HTTP awal >=400 selain 403 dan 429 (403 menjadi `BLOCKED`, 429 menjadi `RATE_LIMITED`); kode HTTP ada di pesan. Run lama di database dapat tercatat `TIMEOUT` dengan pesan "HTTP 429 dari server". Baca pesan spesifiknya. |
+| `PARSING_ERROR` | Tanpa data dan ada kegagalan parsing, **atau** profil termuat tetapi tidak ada satu pun baris publikasi terbaca. Kasus kedua belum bisa dibedakan dari profil yang benar-benar kosong karena belum ada fixture profil kosong yang terverifikasi; `error_message` memuat hitungan `#gsc_prf_in`, `#gsc_a_b`, `tr.gsc_a_tr`, baris tanpa judul, dan judul halaman (maksimal 80 karakter), tanpa HTML mentah. |
+| `NO_DATA` | Dicadangkan untuk profil yang terbukti kosong lewat penanda terverifikasi; saat ini belum ada penanda itu, sehingga scraping daftar tidak menghasilkan `NO_DATA`. Pemeriksaan incremental tanpa publikasi baru juga bukan `NO_DATA`. |
+| `RATE_LIMITED` | HTTP 429 teramati di fase mana pun (navigasi awal, paging, atau detail); prioritas tertinggi. Batch berhenti penuh. |
 
-Jika data sudah ada lalu fase berikutnya diblokir, hasil dapat `PARTIAL_SUCCESS`, bukan `BLOCKED`. `error_message` mempertahankan pesan pertama; jangan menganggapnya daftar seluruh masalah. Detail tambahan berada di `failures`.
+Jika data sudah ada lalu fase berikutnya diblokir, hasil dapat `PARTIAL_SUCCESS`, bukan `BLOCKED`. Saat paging, HTTP 429 hanya dihitung dari respons dokumen/XHR/fetch milik host `scholar.google.*`; 429 dari gambar, analitik, atau host lain tidak menghentikan paging. Respons yang jenis atau host-nya tidak terbaca tetap dihitung. `error_message` mempertahankan pesan pertama; jangan menganggapnya daftar seluruh masalah. Detail tambahan berada di `failures`.
 
 ### 10.2 Keadaan detail yang perlu dibedakan
 
 | Keadaan | Perilaku |
 |---|---|
 | URL detail tidak tersedia | Failure `detail_url_tidak_tersedia`; tidak otomatis menetapkan parsial. |
-| Timeout navigasi/selector tanpa blokir, atau HTTP detail selain 429 | Failure `detail_fetch_error`, parsial; umumnya lanjut ke publikasi berikutnya. |
+| Timeout navigasi/selector tanpa blokir, atau HTTP detail selain 403 dan 429 | Failure `detail_fetch_error` (dengan `http_status` bila ada respons), parsial; umumnya lanjut ke publikasi berikutnya. |
 | Parsing detail gagal | Failure `detail_parse_error`, parsial; data daftar tetap ada. |
 | HTTP detail 429 | Failure `detail_fetch_error`, parsial, loop detail berhenti tanpa retry otomatis. |
-| CAPTCHA/halaman blokir saat detail | Failure `detail_blocked`, fase detail berhenti; data daftar dipertahankan. |
+| CAPTCHA/halaman blokir atau HTTP 403 saat detail | Failure `detail_blocked` (403 dengan `http_status`), fase detail berhenti; data daftar dipertahankan. Run berstatus parsial dan ditandai sinyal pembatasan sehingga memicu cooldown. |
 | Detail berhasil diparse, tetapi field tidak tersedia | Nilai dapat tetap null; belum tentu menjadi failure atau parsial. |
 | `--tanpa-detail` | Detail sengaja tidak diminta; jangan menafsirkan kolom kosong sebagai kegagalan akses. |
 
@@ -455,10 +466,24 @@ Pada default RAW, status load `RAW_ONLY` menunjukkan runner selesai pada RAW unt
 |---|---|---|
 | 0 | Penyimpanan run nonfatal berhasil; termasuk parsial. | Tidak ada kegagalan pada kandidat yang diproses saat itu. |
 | 1 | Gagal load atau kesalahan pada tahap load. | Ada kandidat gagal. |
-| 2 | Scraping fatal/exception sebelum envelope; kesalahan parser CLI juga dapat memberi 2. | Daftar tidak terbaca; kesalahan parser juga dapat memberi 2. |
+| 2 | Scraping fatal/exception sebelum envelope; kesalahan parser CLI (termasuk `--id` tidak diisi) juga memberi 2. | Daftar tidak terbaca; `--tanpa-detail` dipakai padahal ada kandidat berstatus `sudah` (ditolak sebelum scraping apa pun); kesalahan parser juga dapat memberi 2. |
+| 3 | Rate limit HTTP 429 (`RATE_LIMITED`); envelope tersimpan, tanpa retry. | Tidak dipakai sebagai exit batch; batch berhenti penuh lalu keluar 1 karena dosen itu tercatat `GAGAL_SCRAPE`. |
+| 4 | Cooldown aktif; pesan menyebut waktu pembatasan terakhir (UTC) dan sisa waktu cooldown. Browser tidak dibuka. | Cooldown aktif di awal batch atau sebelum salah satu dosen; batch berhenti penuh. |
+| 5 | Database tidak siap pada pemeriksaan awal. Browser tidak dibuka. | Sama, pada awal batch atau sebelum salah satu dosen; batch berhenti penuh. |
 | 130 | Interupsi pengguna. | Batch dihentikan pengguna. |
 
-CSV batch memakai `OK_RAW` untuk exit 0 pada RAW, `GAGAL_LOAD` untuk 1, `GAGAL_SCRAPE` untuk 2, `GAGAL` untuk kegagalan lain, dan `DILEWATI` untuk tanpa ID. `OK` adalah status mode lanjutan, bukan target panduan ini. Ringkasan batch mencoba membaca RAW untuk kandidat sukses, tetapi pembacaan tambahan tersebut bukan pemeriksaan kelengkapan atau keberhasilan CORE. Exit batch 0 juga tidak mengevaluasi ulang kegagalan lama yang dilewati `--lanjut`.
+CSV batch memakai `OK_RAW` untuk exit 0 pada RAW, `GAGAL_LOAD` untuk 1, `GAGAL_SCRAPE` untuk 2 dan 3, `GAGAL` untuk kegagalan lain, dan `DILEWATI` untuk tanpa ID. `OK` adalah status mode lanjutan, bukan target panduan ini. Ringkasan batch mencoba membaca RAW untuk kandidat sukses, tetapi pembacaan tambahan tersebut bukan pemeriksaan kelengkapan atau keberhasilan CORE. Exit batch 0 juga tidak mengevaluasi ulang kegagalan lama yang dilewati `--lanjut`.
+
+### 10.4 Pemeriksaan awal dan cooldown
+
+Sebelum browser dibuka, runner satu profil, batch, dan jalur incremental batch menjalankan dua pemeriksaan baca-saja (SELECT) pada target database tunggal (`--url` bila diberikan, selain itu environment/`.env`):
+
+1. **Database siap** (`SELECT 1`). Gagal: exit 5, tanpa permintaan ke Google Scholar.
+2. **Cooldown.** Run terbaru di `raw.scholar_scrape_result` yang menandakan pembatasan akses dicari secara global (tidak per dosen): status `RATE_LIMITED` atau `BLOCKED`, atau `error_message` yang memuat `HTTP 429`, `HTTP 403`, `captcha`, `sorry-page`, atau tag `[sinyal pembatasan: ...]`. Tag `[sinyal pembatasan: HTTP 429]` / `[sinyal pembatasan: blokir]` ditaruh scraper di awal `error_message` setiap run yang mengalami 429 atau blokir, walaupun pesan pertamanya galat lain; teks tag dan pola query berasal dari satu konstanta (`src/ingestion/sinyal_pembatasan.py`). Run tanpa data (`data` = null) juga mendapat ringkasan kegagalan di akhir pesan, misalnya `[kegagalan 2: missing_title=2; contoh: daftar#3 missing_title, ...]`, maksimal 300 karakter dan tanpa judul; hanya bagian ringkasan ini yang dapat dipangkas. Run lama berstatus `TIMEOUT` dengan pesan "HTTP 429 dari server" dan blokir di tengah run (`PARTIAL_SUCCESS`) ikut terhitung. Kegagalan membaca riwayat ini juga menghasilkan exit 5.
+
+Bila run pembatasan itu lebih baru dari `--cooldown-jam` jam (default 168 jam = 7 hari; pembatasan 429 sebelumnya bertahan sedikitnya 13 hari), runner keluar dengan exit 4 dan mencetak waktu pembatasan terakhir dalam UTC, waktu berakhirnya cooldown, dan sisa waktunya (misalnya `sisa waktu cooldown: 167 jam 0 menit`). Perbandingan dilakukan dalam UTC karena `scraped_at` disimpan sebagai UTC tanpa zona; zona waktu komputer tidak berpengaruh. Cooldown berakhir tepat N jam setelah pembatasan tercatat.
+
+`--paksa` melewati cooldown dengan peringatan di stderr, tetapi tidak melewati pemeriksaan database. Pada batch, exit 4/5 menghentikan seluruh batch; dosen yang terkena tidak dicatat di progress dan status rosternya tidak diubah, karena dosen itu belum diproses. Keterbatasan: `error_message` hanya menyimpan pesan pertama sebuah run, sehingga blokir yang didahului kegagalan lain dalam run yang sama tidak terdeteksi.
 
 ## 11. Troubleshooting
 
@@ -473,10 +498,10 @@ CSV batch memakai `OK_RAW` untuk exit 0 pada RAW, `GAGAL_LOAD` untuk 1, `GAGAL_S
 | Banyak detail null | Sumber tidak memuat field, detail dilewati/gagal, atau fase dihentikan. | Periksa opsi, URL, `failures`, dan status run. | Jangan isi nilai dugaan; ulangi profil secara terbatas hanya setelah penyebab ditangani. |
 | `PARTIAL_SUCCESS` tetapi failure kosong | Batas putaran atau paging berhenti tanpa failure per publikasi. | Baca `error_message`, `data.batches`, dan opsi `--batch`. | Tinjau kebutuhan kelengkapan; jangan mengulang seluruh batch tanpa evaluasi. |
 | `SUCCESS` tetapi metadata tidak lengkap | Status mengukur jalannya proses, bukan seluruh field. | Periksa detail dan penanda metadata per publikasi. | Laporkan keterbatasan apa adanya. |
-| HTTP 429, CAPTCHA, sorry-page | Pembatasan akses atau halaman blokir. | Bedakan respons HTTP yang diamati dari redirect/blokir HTML. | Hentikan percobaan berulang, beri jeda, ikuti aturan layanan; jangan memakai rotasi identitas/proxy untuk menghindari pembatasan. |
+| HTTP 429, HTTP 403, CAPTCHA, sorry-page | Pembatasan akses atau halaman blokir. | Bedakan respons HTTP yang diamati dari redirect/blokir HTML. | Hentikan percobaan berulang, beri jeda, ikuti aturan layanan; jangan memakai rotasi identitas/proxy untuk menghindari pembatasan. |
 | Koneksi/permission database gagal | Layanan, target, kredensial, role atau hak sequence/tabel tidak sesuai. | Periksa konfigurasi lokal dan target melalui klien tanpa membagikan rahasia. | Minta pengelola memperbaiki akses; jangan memakai superuser sebagai jalan pintas. |
 | Kolom/tabel tidak ditemukan | DDL belum sesuai versi kode. | Bandingkan struktur database dengan DDL RAW. | Tinjau penerapan perubahan bersama pengelola; jangan menghapus volume atau menjalankan migrasi sembarangan. |
-| `--url` tidak mengubah target RAW | Opsi tidak diteruskan ke writer RAW. | Periksa environment dan bagian 3.3. | Gunakan `.env`/environment yang benar, lalu verifikasi target. |
+| Data masuk ke database yang tidak diharapkan | `--url` atau `.env`/environment menunjuk target lain. | Baca baris `Target database:` di awal run dan bagian 3.3. | Hentikan run, perbaiki `--url` atau environment, lalu verifikasi baris target sebelum menjalankan lagi. |
 | `--lanjut` melewati profil gagal/parsial | Statusnya terminal, termasuk `OK_RAW` dan kegagalan tertentu. | Baca catatan terakhir CSV dan envelope. | Jalankan ulang profil yang dipilih setelah peninjauan; jangan menghapus progress untuk memaksa ulang. |
 | Profil terulang padahal memakai progress | Lokasi progress berbeda atau baris rusak diabaikan. | Periksa `--progress`, header, ID dan format CSV. | Simpan salinan catatan, periksa format; jangan mengedit file saat batch berjalan. |
 

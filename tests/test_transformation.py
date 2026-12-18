@@ -352,6 +352,16 @@ def test_turunan_kategori(label, harapan):
     ("A,,B", ["A", "B"]),
     (None, []),
     ("", []),
+    # elemen yang hanya titik / elipsis Unicode (setelah spasi dibuang)
+    ("A, B, \u2026", ["A", "B"]),
+    ("A, . . ., B", ["A", "B"]),
+    ("A, .\u2026, B", ["A", "B"]),
+    ("A, \u2026 \u2026", ["A"]),
+    ("A, .", ["A"]),
+    # nama yang diakhiri elipsis tetap nama
+    ("A, Budi S\u2026", ["A", "Budi S\u2026"]),
+    ("A, Budi S...", ["A", "Budi S..."]),
+    ("A. B., C.", ["A. B.", "C."]),
 ])
 def test_pecah_penulis(nilai, harapan):
     """Pemisahan koma menjaga urutan dan membuang elipsis."""

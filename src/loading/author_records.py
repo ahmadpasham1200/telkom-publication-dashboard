@@ -32,11 +32,12 @@ Kontrak input
        Excel itu sendiri BUKAN tanggung jawab modul ini; wiring
        `baca_daftar` terjadi di Tahap 2.
 
-Catatan tepi yang DIKETAHUI (didokumentasikan, bukan diperbaiki):
-    _pecah_penulis membuang bagian yang isinya "..." tapi
-    membiarkan elipsis Unicode "…" tunggal lolos sebagai nama.
-    Data Scholar nyata memakai "...", dan
-    deteksi_daftar_terpotong mengenali KEDUA ejaan itu.
+Catatan tepi:
+    _pecah_penulis membuang bagian yang hanya berisi titik dan/atau
+    elipsis Unicode ("...", "…", ". . ."), sehingga penanda daftar
+    terpotong tidak pernah menjadi nama penulis. Nama yang diakhiri
+    elipsis ("Budi S…") tetap dipertahankan; deteksi_daftar_terpotong
+    mengenali kedua ejaan elipsis itu.
 
 Cara pakai:
 

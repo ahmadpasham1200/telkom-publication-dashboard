@@ -198,8 +198,12 @@ def _pecah_penulis(nilai):
 
         "Budi Santoso, Budi A. Rahman, ..." -> 3 nama
 
-    Elemen kosong dibuang, dan "..." dibuang juga karena Scholar
-    memakai elipsis untuk menandai daftar yang dipotong. Aturan ini
+    Elemen kosong dibuang, begitu juga elemen yang (setelah spasi
+    dibuang) hanya berisi titik dan/atau elipsis Unicode - "...",
+    "…", ". . .", ".…" - karena Scholar memakai elipsis untuk
+    menandai daftar yang dipotong. Nama yang hanya DIAKHIRI elipsis
+    ("Budi S…") tetap dipertahankan apa adanya: itu nama terpotong,
+    bukan penanda daftar terpotong. Aturan ini
     sengaja konservatif: nama tidak diubah bentuknya, urutan tidak
     dibalik, dan tidak digabung kembali menjadi satu string, supaya
     pemanggil tetap bisa membedakan penulis yang berbeda.
@@ -208,7 +212,13 @@ def _pecah_penulis(nilai):
     if teks is None:
         return []
     nama = [bagian.strip() for bagian in teks.split(",")]
-    return [n for n in nama if n and set(n) != {"."}]
+    return [n for n in nama if n and not _hanya_elipsis(n)]
+
+
+def _hanya_elipsis(teks):
+    """True bila `teks`, tanpa spasi, hanya terdiri atas "." / "…"."""
+    padat = "".join(teks.split())
+    return bool(padat) and set(padat) <= {".", "\u2026"}
 
 
 # ============================================================
