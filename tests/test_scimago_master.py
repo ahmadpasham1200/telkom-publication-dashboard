@@ -332,6 +332,42 @@ def test_all_sources_use_separate_strict_scimago_candidates(tmp_path, monkeypatc
     assert saved['sinta']['status'] == 'unverified'
 
 
+#: Nama database yang dibuat oleh sesi tes ini (bukan database lain).
+_DIBUAT_SCIMAGO = set()
+
+
+def _hapus_db_scimago(admin_url, nama):
+    """Hapus satu database uji. Dijaga dua lapis: nama wajib berawalan
+    'scimago_master_test_' DAN tercatat dibuat oleh sesi tes ini. Tanpa
+    WITH (FORCE); bila DROP gagal, nama database yang tertinggal dicetak
+    jelas lalu galatnya diteruskan (tidak diam)."""
+    import sys
+    import sqlalchemy as sa
+    if not nama.startswith('scimago_master_test_') or nama not in _DIBUAT_SCIMAGO:
+        raise AssertionError('menolak menghapus database yang bukan buatan tes ini: ' + nama)
+    admin = sa.create_engine(admin_url)
+    try:
+        with admin.connect().execution_options(isolation_level='AUTOCOMMIT') as conn:
+            conn.exec_driver_sql(f'DROP DATABASE IF EXISTS "{nama}"')
+        _DIBUAT_SCIMAGO.discard(nama)
+    except Exception as exc:
+        print(f'PERINGATAN: database uji TERTINGGAL, hapus manual setelah diperiksa: {nama} '
+              f'({type(exc).__name__})', file=sys.stderr, flush=True)
+        raise
+    finally:
+        admin.dispose()
+
+
+def test_hapus_db_scimago_menolak_nama_asing():
+    """Non-integrasi: pengaman menolak sebelum menyentuh database apa pun."""
+    url = 'postgresql+psycopg://pengguna@127.0.0.1:9/tidak_dipakai'
+    tak_tercatat = 'scimago_master_test_' + '000000000000'
+    for nama in ('lain_test_000000000000', tak_tercatat, 'publication_dashboard', 'publication_test'):
+        assert nama not in _DIBUAT_SCIMAGO
+        with pytest.raises(AssertionError, match='bukan buatan tes ini'):
+            _hapus_db_scimago(url, nama)
+
+
 @pytest.fixture(scope='module')
 def isolated_scimago_db():
     """Opt-in PostgreSQL test: create a unique database, never change an existing one."""
@@ -345,12 +381,16 @@ def isolated_scimago_db():
     name = 'scimago_master_test_' + uuid.uuid4().hex[:12]
     with admin.connect().execution_options(isolation_level='AUTOCOMMIT') as conn:
         conn.exec_driver_sql(f'CREATE DATABASE "{name}"')
+    _DIBUAT_SCIMAGO.add(name)
+    admin_url = admin.url
     engine = sa.create_engine(admin.url.set(database=name))
     admin.dispose()
-    runner.create_table(engine)
-    print(f'Isolated SCImago test database retained: {name}')
-    yield engine
-    engine.dispose()
+    try:
+        runner.create_table(engine)
+        yield engine
+    finally:
+        engine.dispose()
+        _hapus_db_scimago(admin_url, name)
 
 
 def test_postgres_matched_only_upsert_and_source_protection(isolated_scimago_db, tmp_path):

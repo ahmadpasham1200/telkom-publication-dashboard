@@ -164,6 +164,42 @@ def test_migration_is_additive():
     assert not any(word in sql.upper() for word in ('DROP ', 'TRUNCATE ', 'DELETE ', 'UPDATE '))
 
 
+#: Nama database yang dibuat oleh sesi tes ini (bukan database lain).
+_DIBUAT_SCHOLAR = set()
+
+
+def _hapus_db_scholar(admin_url, nama):
+    """Hapus satu database uji. Dijaga dua lapis: nama wajib berawalan
+    'scholar_raw_fields_test_' DAN tercatat dibuat oleh sesi tes ini. Tanpa
+    WITH (FORCE); bila DROP gagal, nama database yang tertinggal dicetak
+    jelas lalu galatnya diteruskan (tidak diam)."""
+    import sys
+    import sqlalchemy as sa
+    if not nama.startswith('scholar_raw_fields_test_') or nama not in _DIBUAT_SCHOLAR:
+        raise AssertionError('menolak menghapus database yang bukan buatan tes ini: ' + nama)
+    admin = sa.create_engine(admin_url)
+    try:
+        with admin.connect().execution_options(isolation_level='AUTOCOMMIT') as conn:
+            conn.exec_driver_sql(f'DROP DATABASE IF EXISTS "{nama}"')
+        _DIBUAT_SCHOLAR.discard(nama)
+    except Exception as exc:
+        print(f'PERINGATAN: database uji TERTINGGAL, hapus manual setelah diperiksa: {nama} '
+              f'({type(exc).__name__})', file=sys.stderr, flush=True)
+        raise
+    finally:
+        admin.dispose()
+
+
+def test_hapus_db_scholar_menolak_nama_asing():
+    """Non-integrasi: pengaman menolak sebelum menyentuh database apa pun."""
+    url = 'postgresql+psycopg://pengguna@127.0.0.1:9/tidak_dipakai'
+    tak_tercatat = 'scholar_raw_fields_test_' + '000000000000'
+    for nama in ('lain_test_000000000000', tak_tercatat, 'publication_dashboard', 'publication_test'):
+        assert nama not in _DIBUAT_SCHOLAR
+        with pytest.raises(AssertionError, match='bukan buatan tes ini'):
+            _hapus_db_scholar(url, nama)
+
+
 @pytest.fixture(scope='module')
 def isolated_db():
     """Opt-in: creates a NEW database; never migrates an existing database."""
@@ -177,8 +213,21 @@ def isolated_db():
     name = 'scholar_raw_fields_test_' + uuid.uuid4().hex[:12]
     with admin.connect().execution_options(isolation_level='AUTOCOMMIT') as conn:
         conn.exec_driver_sql(f'CREATE DATABASE "{name}"')
+    _DIBUAT_SCHOLAR.add(name)
+    admin_url = admin.url
     engine = sa.create_engine(admin.url.set(database=name))
     admin.dispose()
+    try:
+        yield from _siapkan_scholar(engine)
+    finally:
+        engine.dispose()
+        _hapus_db_scholar(admin_url, name)
+
+
+def _siapkan_scholar(engine):
+    """Isi database uji yang baru dibuat (langkah lama, tidak berubah)."""
+    import sqlalchemy as sa
+    from pathlib import Path
     # All writes below target only the freshly created, uniquely named DB.
     with engine.connect() as conn:
         conn.exec_driver_sql('CREATE SCHEMA raw')
@@ -200,9 +249,7 @@ def isolated_db():
         # Restore transactional mode before returning this connection to pool.
         raw.driver_connection.autocommit = False
         raw.close()
-    print(f'Isolated migration database retained: {name}')
     yield engine
-    engine.dispose()
 
 
 def test_postgres_migration_and_raw_roundtrip(isolated_db, monkeypatch):
