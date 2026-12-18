@@ -12,7 +12,7 @@ Loader terbaru memerlukan migration aditif `sql/ddl/15_add_raw_scholar_detail_fi
 sebelum scraping yang menulis RAW; migration tidak dijalankan otomatis pada database lama.
 
 1. Runner menerima ID profil, atau membaca daftar ID dari Excel untuk mode batch.
-2. Scraper mengambil profil dan daftar publikasi, kemudian mencoba mengambil halaman detail setiap publikasi (kecuali `--tanpa-detail` pada runner satu profil).
+2. Scraper mengambil profil dan daftar publikasi, kemudian mencoba mengambil halaman detail setiap publikasi (kecuali dengan `--tanpa-detail`; di batch hanya untuk dosen berstatus `belum`).
 3. Hasil dikemas sebagai envelope: identitas run, status, waktu, data, dan informasi kegagalan.
 4. Loader menyimpan envelope ke `raw.scholar_scrape_result`. Bila data dan ID hasil tersedia, loader juga menyimpan profil, publikasi, dan penulis publikasi ke `raw.scholar_author`, `raw.scholar_publication`, dan `raw.scholar_publication_author` dalam transaksi RAW yang sama.
 5. Runner mencetak ringkasan. Mode batch juga mencatat progress CSV untuk setiap dosen.
@@ -29,9 +29,11 @@ src/
   transformation/   # Mapper untuk pemrosesan lanjutan
   enrichment/       # Backfill terpisah, bukan bagian scraping default
   journal_index/    # Katalog/verifikasi jurnal dengan CLI terpisah
+  sinta_master/     # Master peringkat SINTA dari PDF SK (luring, CLI terpisah)
   validation/       # Placeholder validasi
 tests/             # Pengujian parser, loader, CLI, dan modul lainnya
 fixtures/scholar/   # HTML acuan pengujian; harus dipertahankan
+config/sinta/      # Manifest SK dan daftar pencabutan untuk master SINTA
 sql/ddl/           # DDL dan perubahan skema bernomor
 sql/maintenance/   # SQL pemeliharaan manual, terpisah dari inisialisasi
 docs/              # Dokumentasi dan rencana historis; sebagian masih kosong
@@ -102,7 +104,7 @@ Ganti `SCHOLAR_ID_ANDA` dengan nilai parameter `user` pada URL profil, bukan sel
 python -m src.pipeline.run_pipeline --id SCHOLAR_ID_ANDA
 ```
 
-Bentuk skrip juga tersedia: `python src/pipeline/run_pipeline.py --id SCHOLAR_ID_ANDA`. Untuk ID yang diawali tanda minus, gunakan `--id=SCHOLAR_ID_ANDA`. Selalu isi ID secara eksplisit karena kode memiliki ID bawaan.
+Bentuk skrip juga tersedia: `python src/pipeline/run_pipeline.py --id SCHOLAR_ID_ANDA`. Untuk ID yang diawali tanda minus, gunakan `--id=SCHOLAR_ID_ANDA`. `--id` wajib diisi; tanpa `--id` runner berhenti dengan kesalahan argumen (exit 2) sebelum scraping. Tidak ada ID bawaan.
 
 ```sh
 python -m src.pipeline.run_pipeline --id SCHOLAR_ID_ANDA --headed --batch 5 --tampil 10
@@ -111,7 +113,7 @@ python -m src.pipeline.run_pipeline --id SCHOLAR_ID_ANDA --tanpa-detail
 
 | Argumen satu profil | Perilaku |
 |---|---|
-| `--id` | ID profil Google Scholar |
+| `--id` | Wajib: ID profil Google Scholar |
 | `--headed` | Menampilkan browser; default headless |
 | `--tanpa-detail` | Melewati pengambilan detail; kelengkapan metadata/nama dapat berkurang |
 | `--batch` | Batas klik "Tampilkan lainnya", default 60; bukan jumlah profil |
@@ -120,13 +122,24 @@ python -m src.pipeline.run_pipeline --id SCHOLAR_ID_ANDA --tanpa-detail
 | `--referensi-dosen` | Excel referensi identitas; default `data/dosen/Data dosen.xlsx` |
 | `--raw-only` | Menegaskan mode default, berhenti setelah RAW |
 | `--load-core` | Opsi lanjutan untuk transformasi/loading STAGING/CORE; bukan alur utama |
-| `--url` | Tersedia pada parser, tetapi bukan pengganti konfigurasi koneksi RAW; lihat batasan di bawah |
+| `--url` | Target database untuk SEMUA operasi run, menggantikan `.env`/environment; lihat "Target database tunggal" di bawah |
 | `--echo-sql` | Opsi log SQL pada koneksi yang menerima flag; tidak diteruskan ke writer RAW dan dapat mengekspos parameter pada log |
+| `--cooldown-jam` | Jendela cooldown setelah pembatasan akses, default 168 jam (7 hari); 0 = nonaktif. Lihat "Pemeriksaan awal dan cooldown" |
+| `--paksa` | Melewati pemeriksaan cooldown dengan peringatan; tidak melewati pemeriksaan database. Tidak disarankan |
 | `-h`, `--help` | Menampilkan bantuan tanpa memulai scraping |
 
 Referensi Excel yang tidak ada/tidak terbaca menonaktifkan verifikasi identitas tanpa menghentikan run. Nama dan ID yang belum dapat diverifikasi tidak boleh dianggap pasti milik pemilik profil.
 
-**Batasan koneksi:** `run_pipeline` tidak meneruskan `--url` ke writer RAW yang membuka koneksinya sendiri melalui `connect()`. Pada mode default, target penulisan RAW tetap dari `.env`/environment; pada `--load-core`, URL dapat memengaruhi koneksi CORE sehingga target RAW dan CORE berpotensi berbeda. Panduan ini menggunakan konfigurasi environment dan tidak memakai `--url`.
+**Target database tunggal:** bila `--url` diberikan, SEMUA operasi database run memakai target itu: pemeriksaan awal, riwayat cooldown, penulis RAW, loader STAGING/CORE, dan pada batch juga status roster, judul tersimpan (jalur incremental), statistik, serta setiap dosen (diteruskan ke anak). Tanpa `--url`, semuanya memakai konfigurasi `.env`/environment. Setiap run mencetak `Target database: <nama_db> di <host>:<port>` (batch mencetaknya sekali di awal, lalu tiap dosen mencetaknya lagi) supaya target dapat diperiksa sebelum scraping. User, password, dan URL utuh tidak pernah dicetak; password `--url` juga disensor dari pesan galat. `--echo-sql` dapat memuat parameter data pada log; jangan membagikannya tanpa pemeriksaan.
+
+### Pemeriksaan awal dan cooldown
+
+Sebelum browser dibuka, runner menjalankan dua pemeriksaan baca-saja (SELECT) pada target database tunggal (`--url` bila diberikan, selain itu `.env`/environment):
+
+1. **Database siap.** Bila koneksi atau query pemeriksaan gagal, runner berhenti dengan exit 5. Tidak ada permintaan ke Google Scholar dan tidak ada yang ditulis.
+2. **Cooldown.** Runner mencari run terbaru di `raw.scholar_scrape_result` yang menandakan pembatasan akses: status `RATE_LIMITED` atau `BLOCKED`, atau `error_message` yang memuat `HTTP 429`, `HTTP 403`, `captcha`, `sorry-page`, atau tag `[sinyal pembatasan: ...]` (termasuk run lama berstatus `TIMEOUT` dengan pesan "HTTP 429 dari server", dan blokir di tengah run yang berstatus `PARTIAL_SUCCESS`). Scraper menaruh tag `[sinyal pembatasan: HTTP 429]` atau `[sinyal pembatasan: blokir]` di awal `error_message` setiap run yang mengalaminya, walaupun pesan pertamanya galat lain, sehingga pembatasan tidak tertutup galat sebelumnya. Run tanpa data juga mendapat ringkasan kegagalan singkat (maksimal 300 karakter, tanpa judul) di akhir pesan. Pencarian bersifat global, tidak per dosen. Bila run itu lebih baru dari `--cooldown-jam` jam (default 168 = 7 hari, karena pembatasan 429 sebelumnya terbukti bertahan sedikitnya 13 hari), runner berhenti dengan exit 4 dan mencetak waktu pembatasan terakhir (UTC), waktu berakhirnya cooldown, serta sisa waktu, misalnya `sisa waktu cooldown: 167 jam 0 menit`.
+
+Waktu dibandingkan dalam UTC (`scraped_at` disimpan sebagai UTC tanpa zona), sehingga zona waktu komputer tidak memengaruhi hasil. Cooldown berakhir tepat N jam setelah pembatasan tercatat. `--paksa` hanya melewati cooldown, dengan peringatan; pemeriksaan database tetap berjalan. `error_message` hanya menyimpan pesan pertama sebuah run, jadi blokir yang didahului kegagalan lain dalam run yang sama tidak terdeteksi.
 
 ## Scraping batch dari Excel
 
@@ -141,19 +154,21 @@ Bentuk modul `python -m src.pipeline.run_batch` juga tersedia. Batch memakai fil
 | Argumen batch | Perilaku |
 |---|---|
 | `--file` | Wajib: path workbook Excel |
-| `--jeda` | Jeda antarprofil dalam detik, default 8; tidak menjamin terhindar dari pembatasan akses |
+| `--jeda` | Jeda antarprofil dalam detik, default 180; nilai negatif dikoreksi menjadi 0; tidak menjamin terhindar dari pembatasan akses |
 | `--lanjut` | Melewati ID dengan status terminal pada progress |
 | `--ulang` | Mengabaikan filter `--lanjut`; mengulang kandidat setelah filter `--mulai` |
 | `--mulai` | Mulai dari baris data ke-N, 1-based, default 1; bukan nomor baris header Excel |
 | `--progress` | Path CSV, default `data dosen/progress_batch.csv` |
 | `--headed`, `--batch` | Diteruskan ke runner satu profil; `--batch` tetap batas klik per profil |
 | `--tampil` | Baris tabel per profil; default batch 0 |
+| `--tanpa-detail` | Hanya untuk dosen berstatus `belum`; ada kandidat `sudah` = ditolak, exit 2 (lihat di bawah) |
 | `--diam` | Diterima untuk kompatibilitas; batch selalu meneruskannya |
 | `--raw-only`, `--load-core` | Default RAW; pemrosesan lanjutan harus eksplisit |
-| `--url`, `--echo-sql` | Diteruskan, dengan batasan koneksi RAW yang sama seperti satu profil |
+| `--url`, `--echo-sql` | Diteruskan; `--url` menjadi target tunggal seluruh batch dan tiap dosen |
+| `--cooldown-jam`, `--paksa` | Dipakai pada pemeriksaan awal batch dan diteruskan ke tiap dosen; default 168 jam |
 | `-h`, `--help` | Bantuan tanpa memulai batch |
 
-Batch tidak menyediakan `--tanpa-detail` atau `--referensi-dosen` sebagai argumen tersendiri.
+`--tanpa-detail` di batch hanya untuk dosen berstatus `belum` (scrape penuh) dan diteruskan ke tiap profil; kolom `detail_*` hasilnya kosong. Bila ada satu saja kandidat berstatus `sudah` (jalur incremental), batch ditolak dengan exit 2 sebelum scraping apa pun, karena publikasi baru akan tersimpan tanpa detail selamanya: run incremental berikutnya menganggap judulnya sudah ada. Batch tidak menyediakan `--referensi-dosen` sebagai argumen tersendiri; file `--file` selalu dipakai sebagai referensi.
 
 ## Memeriksa hasil dan melanjutkan proses
 
@@ -170,9 +185,34 @@ LIMIT 20;
 
 Lihat pula `raw.scholar_publication` melalui `result_id` dan `raw.scholar_publication_author` melalui `raw_publication_id` bila perlu menelusuri penulis. Jangan menyamakan isi tabel RAW dengan data yang sudah bersih atau bebas duplikasi.
 
-Status scraper mencakup `SUCCESS`, `PARTIAL_SUCCESS`, `BLOCKED`, `TIMEOUT`, `NO_DATA`, dan `PARSING_ERROR`. Detail atau nama penulis tidak selalu lengkap. Batas `--batch` dapat menghasilkan `PARTIAL_SUCCESS` meskipun `records_failed=0` dan daftar kegagalan kosong.
+Status scraper mencakup `SUCCESS`, `PARTIAL_SUCCESS`, `BLOCKED`, `TIMEOUT`, `NO_DATA`, `PARSING_ERROR`, dan `RATE_LIMITED` (HTTP 429). Profil yang termuat tetapi tanpa satu pun baris publikasi terbaca dicatat `PARSING_ERROR`, bukan `NO_DATA`, karena belum ada penanda profil kosong yang terverifikasi; `error_message` memuat hitungan elemen utama halaman dan judul halaman sebagai bahan diagnosis. Detail atau nama penulis tidak selalu lengkap. Batas `--batch` dapat menghasilkan `PARTIAL_SUCCESS` meskipun `records_failed=0` dan daftar kegagalan kosong, yaitu bila tombol "Tampilkan lainnya" masih tampil dan aktif saat batas tercapai. Bila tombol sudah tidak tampil atau nonaktif, hasilnya tetap lengkap. Setiap entri kegagalan membawa `phase` (`daftar` atau `detail`); baris daftar tanpa judul dicatat sekali per posisi baris walaupun tabel terbaca ulang.
 
-Pada mode RAW default, exit code satu profil adalah 0 untuk penyimpanan run nonfatal (termasuk parsial), 1 untuk kegagalan load, 2 untuk kegagalan scraping, dan 130 untuk interupsi. Kesalahan argumen juga dapat menghasilkan exit 2. Status fatal dapat tetap tercatat di RAW; exit 0 bukan jaminan kelengkapan.
+Pada jalur incremental batch (dosen berstatus "Sudah" di roster), pemeriksaan tanpa publikasi baru hanya menjadi `SUCCESS` bila seluruh daftar terbaca sampai habis. Bila daftar terpotong (batas `--batch`, klik "Tampilkan lainnya" gagal, atau baris baru tidak muncul dalam batas waktu), hasilnya `PARTIAL_SUCCESS`, bukan `SUCCESS` maupun `NO_DATA`, karena publikasi baru bisa berada di halaman yang tidak terbaca. Dosen yang hasilnya parsial ditandai "Belum" dengan pemeriksaan "parsial", sehingga run berikutnya memakai jalur penuh dan **mengambil ulang detail semua publikasinya**. Ini menambah jumlah permintaan ke Google Scholar; pertimbangkan hal itu sebelum menjalankan ulang batch.
+
+Exit code satu profil (`run_pipeline`) pada mode RAW default:
+
+| Exit | Arti |
+|---|---|
+| 0 | Run nonfatal tersimpan (termasuk parsial); bukan jaminan kelengkapan |
+| 1 | Gagal load, atau status load tidak dikenali |
+| 2 | Scraping fatal (`BLOCKED`, `TIMEOUT`, `NO_DATA`, `PARSING_ERROR`) atau exception sebelum envelope; juga kesalahan argumen, termasuk `--id` tidak diisi |
+| 3 | Rate limit HTTP 429 (`RATE_LIMITED`); envelope tetap tersimpan di RAW, tanpa retry |
+| 4 | Cooldown aktif: pembatasan akses tercatat kurang dari `--cooldown-jam` jam lalu; pesan menyebut sisa waktu cooldown. Browser tidak dibuka |
+| 5 | Database tidak siap: pemeriksaan awal gagal. Browser tidak dibuka; `--paksa` tidak berlaku |
+| 130 | Interupsi pengguna (Ctrl+C) |
+
+Status fatal dapat tetap tercatat di RAW (exit 2 dan 3); exit 4 dan 5 terjadi sebelum scraping sehingga tidak ada run yang tercatat.
+
+Exit code batch (`run_batch`):
+
+| Exit | Arti |
+|---|---|
+| 0 | Semua kandidat yang diproses berhasil |
+| 1 | Ada kandidat gagal (`GAGAL_LOAD`, `GAGAL_SCRAPE`, `GAGAL`); juga setelah batch berhenti penuh karena rate limit HTTP 429 (exit anak 3) |
+| 2 | Daftar tidak terbaca (file atau kolom `scholar_id`), kesalahan argumen, atau `--tanpa-detail` dipakai padahal ada kandidat berstatus `sudah` (ditolak sebelum scraping apa pun) |
+| 4 | Cooldown aktif di awal batch atau sebelum salah satu dosen; batch berhenti penuh |
+| 5 | Database tidak siap di awal batch atau sebelum salah satu dosen; batch berhenti penuh |
+| 130 | Interupsi pengguna (Ctrl+C) |
 
 CSV progress memuat `scholar_id`, `nama`, `status`, `exit_code`, dan `waktu`:
 
@@ -187,7 +227,105 @@ CSV progress memuat `scholar_id`, `nama`, `status`, `exit_code`, dan `waktu`:
 
 `--lanjut` melewati `OK`, `OK_RAW`, `GAGAL_LOAD`, `GAGAL_SCRAPE`, dan `DILEWATI`; jadi bukan otomatis mencoba ulang semua kegagalan. `GAGAL` tidak terminal. Untuk melengkapi profil parsial atau mencoba ulang profil gagal, jalankan satu profil secara eksplisit. `--ulang` dapat mengulang banyak profil dan menghasilkan run baru; tinjau daftar terlebih dahulu. Jangan mengedit/menyimpan ulang CSV dengan Excel saat proses berjalan.
 
-Exit batch 0 berarti tidak ada kegagalan di antara kandidat yang diproses saat itu; status lama yang dilewati tidak dihitung ulang. Exit 1 berarti ada kegagalan, 2 berarti daftar tidak terbaca, dan 130 berarti interupsi. Ringkasan batch juga mencoba membaca RAW untuk kandidat sukses; pembacaan tambahan ini bukan bukti kelengkapan.
+Exit batch 0 berarti tidak ada kegagalan di antara kandidat yang diproses saat itu; status lama yang dilewati tidak dihitung ulang. Exit 1 berarti ada kegagalan (juga dipakai ketika batch berhenti karena HTTP 429 dari salah satu dosen), 2 berarti daftar tidak terbaca, 4 berarti cooldown aktif, 5 berarti database tidak siap, dan 130 berarti interupsi. Pemeriksaan awal dijalankan sekali sebelum Excel atau progress disentuh, lalu diulang sebelum tiap dosen (termasuk jalur incremental). Exit 4/5 menghentikan seluruh batch; dosen yang terkena tidak dicatat di progress (bukan `GAGAL_SCRAPE`) dan status rosternya tidak diubah. `--cooldown-jam` dan `--paksa` tersedia juga di batch dan diteruskan ke tiap dosen. Ringkasan batch juga mencoba membaca RAW untuk kandidat sukses; pembacaan tambahan ini bukan bukti kelengkapan.
+
+## Master peringkat akreditasi SINTA dari SK (luring)
+
+Modul `src/sinta_master/` membangun master peringkat akreditasi jurnal dari PDF SK Kemdiktisaintek (salinan arsip LPFEB Universitas Trisakti) **tanpa internet**. Modul ini terpisah dari `src/journal_index` dan tidak mengubah perilaku SCImago, Scopus, Crossref, atau katalog SINTA.
+
+| Berkas | Isi |
+|---|---|
+| `data/sinta/sk/` | PDF SK (di-ignore Git; jangan di-commit, diganti nama, atau dipindah) |
+| `config/sinta/DAFTAR_SK.csv` | Manifest: satu baris per PDF, termasuk `skema_peringkat`, `dipakai`, `alasan_tidak_dipakai`, `sha256` |
+| `config/sinta/PENCABUTAN_SK.csv` | Diktum pencabutan antar-SK beserta kutipan persisnya |
+| `config/sinta/OCR_HALAMAN.csv` | Halaman tanpa lapisan teks yang di-OCR per berkas (`semua` atau daftar halaman) |
+| `data/sinta/cache/ekstraksi/` | Hasil ekstraksi per SK (JSON, di-ignore Git) |
+| `data/sinta/cache/ocr/` | Kata hasil OCR per halaman (JSON, di-ignore Git), dikunci sha256 PDF, dpi, bahasa, dan versi praproses |
+| `sql/ddl/22_...`, `sql/ddl/23_...` | Tabel `raw.sinta_sk_dokumen`, `raw.sinta_sk_pencabutan`, `raw.sinta_accreditation_master`, view `mart.v_sinta_peringkat_terkini` dan `mart.v_sinta_katalog_vs_sk` |
+
+### Cara memperbarui master
+
+1. Letakkan PDF SK baru di `data/sinta/sk/`. Jangan menimpa berkas lama.
+2. Tambahkan satu baris di `config/sinta/DAFTAR_SK.csv`:
+   - nomor SK persis dari **badan SK**, bukan dari surat pengantar;
+   - tanggal ditetapkan, periode, `jenis_dokumen` (`peringkat` atau `perpanjangan`), `skema_peringkat`, dan `sha256` berkas.
+   - Skema ditetapkan per SK: `lama_1_6` (Permenristekdikti 9/2018) atau `baru` (Permendiktisaintek 9/2026, peringkat 1-4). Skema tidak ditebak dari label atau tanggal.
+   - Duplikat atau salinan lain diberi `dipakai=tidak` beserta alasannya.
+3. Bila SK memuat diktum pencabutan, tambahkan barisnya di `config/sinta/PENCABUTAN_SK.csv` dengan kutipan persis.
+4. Periksa manifest terhadap folder (nama berkas dan sha256):
+   `python -B -m src.sinta_master.run_master_sinta manifest`
+5. Ekstrak tanpa database, lalu periksa ringkasan per SK (jumlah baris per peringkat, flag, status baca):
+   `python -B -m src.sinta_master.run_master_sinta ekstrak --sk <nomor SK>`
+   - SK yang (sebagian) berupa pindaian diekstrak dengan `--ocr`. Halaman yang di-OCR diambil dari `config/sinta/OCR_HALAMAN.csv`; halaman yang punya lapisan teks tidak pernah di-OCR. Tanpa `--ocr` tidak ada OCR sama sekali, sehingga mengekstrak ulang SK pindaian tanpa `--ocr` mengembalikannya ke `belum_terbaca`.
+   - OCR memakai Tesseract bawaan PyMuPDF (`get_textpage_ocr`), bahasa `ind+eng`, dpi 300 (`--dpi`). Folder data bahasa dicari berlapis: `--tessdata`, lalu variabel `SINTA_TESSDATA`, lalu `TESSDATA_PREFIX`, lalu `C:/Program Files/Tesseract-OCR/tessdata`. PATH dan variabel sistem tidak diubah. Bila `ind.traineddata` tidak ada, proses berhenti (kode 4) dan tidak turun ke bahasa lain.
+   - Sebelum OCR, garis tabel dihapus dari gambar dan gambar dipotong per baris tabel (diberi celah putih), agar Tesseract tidak membaca garis sebagai huruf atau menggabungkan teks dua baris tabel.
+6. Terapkan migrasi `sql/ddl/22_create_sinta_accreditation_master.sql` lalu `23_create_sinta_peringkat_views.sql` sekali, secara manual. Keduanya additive dan aman diulang.
+7. Lihat dulu dengan dry-run, lalu simpan:
+   `python -B -m src.sinta_master.run_master_sinta muat`, kemudian `... muat --save`.
+   Dry-run tidak membuka koneksi. `--save` menulis per SK dalam satu transaksi dan idempoten: menjalankan ulang dengan cache yang sama menghasilkan isi tabel yang identik.
+
+Kode keluar:
+
+- `0`: semua SK terbaca lengkap;
+- `1`: ada SK `sebagian` atau `belum_terbaca`;
+- `2`: galat fatal (manifest, hash, atau label peringkat di luar skema pada teks asli);
+- `3`: migrasi 22 belum diterapkan;
+- `4`: OCR tidak bisa dijalankan (folder tessdata atau `ind.traineddata` tidak ada).
+
+### Aturan data
+
+- **Teks asli selalu disimpan.** Kolom yang disimpan apa adanya: `eissn_asli`, `nama`, `penerbit`, `keterangan_asli`, `nomor_asli`.
+- **Baris bermasalah tidak dibuang dan tidak diperbaiki diam-diam.** Masalahnya dicatat di `parse_flags`, misalnya `eissn_cek_gagal`, `eissn_7_digit`, `nomor_lompat`, `bagian_tidak_cocok`, `keterangan_ocr_toleran`, `karakter_nul_diganti`.
+  - Baris dengan flag fatal (eISSN tidak sah, keterangan tak terbaca, OCR tidak terverifikasi) tetap ada di master, tetapi tidak ikut peringkat terkini.
+- **Baris hasil OCR** (`sumber_teks='ocr'`): eISSN yang tidak lolos digit pengecek diberi `ocr_tidak_terverifikasi`; keterangan yang polanya tidak dikenali (setelah pencocokan longgar kata kunci status) diberi `ocr_status_tidak_dikenal`. Keduanya fatal: barisnya disimpan, tetapi tidak ikut peringkat terkini. Digit tidak pernah ditebak; derau garis tabel (`|`) hanya dikupas dari ujung kata.
+  - Pengaman tambahan baris OCR: `ocr_status_tidak_konsisten` (FATAL) bila arah naik/turun bertentangan dengan peringkat asal dan baru, atau keterangan memuat angka peringkat yang saling bertentangan. `mulai_tak_terbaca` (tidak fatal) bila tahun "mulai" hilang tetapi tahun "sampai" terbaca.
+  - `nomor_terbaca_sebagian` (tidak fatal, semua sumber): kata Volume/Nomor tidak diikuti angka (angka hilang atau terbaca huruf), tetapi tahunnya ada; angka yang hilang tidak ditebak.
+  - `eissn_beda_dari_sk_lain` (tidak fatal, dipasang pemuat): eISSN baris OCR lolos digit pengecek tetapi berbeda dari eISSN baris berlapis teks yang namanya sama persis di SK lain. Dugaan, belum diverifikasi: jurnal lain bernama sama atau ISSN lain (mis. Alinea 2809-4204 vs 2614-7599, English Education Journal 3025-9789 vs 2502-4566; dua pindaian independen SK 2/C membaca eISSN yang sama).
+- **Peringkat diambil dari keterangan baris, bukan dari judul bagian.** Judul bagian hanya dipakai untuk flag tidak fatal `bagian_tidak_cocok`; flag ini muncul antara lain bila judul bagian berlatar abu-abu tidak terbaca OCR sehingga baris mewarisi judul bagian sebelumnya.
+- **Kolom tahun turunan bisa ditelusuri.** `berlaku_dari_tahun` dan `berlaku_sampai_tahun` diambil dari potongan `berlaku_dari`/`berlaku_sampai`, dan angkanya wajib muncul di `keterangan_asli` (dijaga CHECK di migrasi 22).
+  - Pembacaan longgar untuk salah eja OCR hanya mengubah kata, **tidak pernah angka**.
+- **Peringkat terkini = SK terbaru menang per eISSN.**
+  - Baris "Tidak Terakreditasi" ikut, dan tampil sebagai `tidak terakreditasi (SK ...)`.
+  - eISSN yang tidak ada di view berarti **tidak ditemukan di daftar SK yang termuat**. `mart.v_sinta_katalog_vs_sk` menuliskan ketiga keadaan itu secara eksplisit untuk jurnal di katalog SINTA.
+- **Kebijakan pencabutan** (`muat --kebijakan-pencabutan`, bawaan `sebagian`):
+  - Diktum KEENAM SK 295/C, 2/C, 156/C dan 355/DST mencabut penuh SK 10/C/C3/DT.05.00/2025.
+  - `sebagian`: pencabutan penuh tidak diterapkan, dan diperlakukan seperti "sepanjang mengenai" jurnal yang tercantum di SK pencabut (SK terbaru menang per jurnal). Alasan pendukung: katalog SINTA 3 Nov 2026 masih menulis IJoICT S3, padahal jurnal itu hanya tercantum di 10/C.
+  - `harfiah`: seluruh baris 10/C keluar dari peringkat terkini.
+  - Kolom `catatan_pencabutan` di view menunjukkan pencabutan yang berlaku.
+  - **Keputusan final (K3, setelah SK 295 terbaca lewat OCR): tetap `sebagian`.** Alasannya: pada kebijakan `harfiah`, TEKTRIKA, JMI, dan Indonesian Journal of Digital Public Relation hilang dari peringkat terkini dan JMECS turun ke S3 (SK 204), padahal katalog SINTA 3 Nov 2026 menulis S4; selain itu SK 295 (reakreditasi periode II 2025) hanya beririsan dengan 11 dari 3.648 eISSN di 10/C, jadi SK pencabut tidak memuat ulang isi 10/C.
+  - Diktum KELIMA SK 10/C ("Keputusan Direktur Jenderal Riset dan Pengembangan tentang Peringkat Akreditasi Jurnal Ilmiah yang telah terbit sebelum keputusan ini sudah tidak berlaku") tidak menyebut nomor SK. SK 2022-2024 di arsip diterbitkan Dirjen Diktiristek, jadi diktum ini tidak dimasukkan sebagai pencabutan.
+- **SK 169/E/KPT/2024 (peringkat 1 terindeks bereputasi internasional)** bersifat bersyarat. Semua barisnya diberi flag `syarat_terindeks` dan ditampilkan sebagai "peringkat bersyarat". Fallback tidak diotomatiskan. Kutipan diktumnya (dibaca visual dari gambar halaman):
+  > KETIGA: "Dalam hal jurnal ilmiah sebagaimana dimaksud dalam Diktum KESATU tidak terdata dalam sistem pengindeks bereputasi internasional, hasil akreditasi peringkat 1 sebagaimana dimaksud dalam Diktum KESATU dinyatakan tidak berlaku sejak tanggal mulai tidak terdata dalam sistem pengindeks bereputasi internasional."
+  >
+  > KEEMPAT: "Jurnal ilmiah sebagaimana dimaksud dalam Diktum KETIGA memperoleh peringkat akreditasi sesuai dengan peringkat akreditasi terakhir yang masih berlaku sebelum Keputusan Direktur Jenderal ini ditetapkan."
+
+  Jumlah baris terdampak bisa dilihat dengan `SELECT count(*) FROM raw.sinta_accreditation_master WHERE 'syarat_terindeks' = ANY(parse_flags)`. Per 2026-12-18 (lampiran hasil OCR) nilainya 137 baris.
+
+### Celah yang diketahui (per 2026-12-18)
+
+- **SK perpanjangan 181/E/KPT/2024** tidak ada di arsip dan tidak dirujuk SK mana pun. Bila berkasnya didapat, cukup tambahkan baris DAFTAR_SK (`jenis_dokumen=perpanjangan`).
+- **Periode III 2023 diduga tidak ada:** tidak satu SK pun menyebutnya, dan BA SK 72/E/KPT/2024 (28 Nov 2023) mencakup usulan tahun 2023. Ini bukti tidak langsung.
+- **SK 295/C, 2/C, dan 169/E** seluruhnya pindaian dan sudah dibaca lewat OCR (`sumber_teks='ocr'`). Pada SK 295, OCR halaman meloloskan 1.280 dari 1.384 eISSN; kegagalan terbanyak adalah angka 7 terbaca 1. Sel eISSN dari 104 baris yang gagal di-OCR ulang pada 600 dpi (`eissn_dari_ocr_sel`); hasil baru dipakai hanya bila lolos digit pengecek, sehingga 58 pulih dan 46 tetap `ocr_tidak_terverifikasi` (tidak ikut peringkat terkini; digitnya tidak ditebak). Validasi silang dengan SK berlapis teks (nama jurnal cocok persis): eISSN OCR yang lolos digit pengecek sepakat pada 973 dari 990 baris (98,3%); 17 sisanya berselisih 4 digit atau lebih. Dugaan (belum diverifikasi manual): itu jurnal lain yang bernama sama atau ISSN lain, bukan salah baca; daftar 38 kasus berselisih (nama persis dan mirip) disimpan di luar repo untuk diperiksa. Tidak ditemukan salah baca yang lolos digit pengecek pada sampel yang bisa divalidasi; salah baca multi-digit tetap bisa lolos dengan peluang sekitar 1/11.
+- **Usulan OCR yang ditunda** (mengubah praproses/aturan untuk semua SK; butuh uji regresi pada halaman SK 295, 2/C, dan 169 yang sudah tervalidasi): (a) memutihkan latar abu-abu sebelum OCR, supaya kepala tabel dan judul bagian berlatar abu-abu (SK 177) terbaca. Usulan (b) diterapkan dalam versi SEMPIT: baris tanpa keterangan di bawah judul yang terbaca persis "Tidak Terakreditasi" di halaman yang sama diberi `jenis_status='tidak_terakreditasi'` dan flag `status_dari_bagian` (K9; dry-run di semua SK mengubah 5 baris: SK 79 hlm 185 no 1-2 dan SK 177 hlm 307 no 1-3, tanpa perubahan lain). Baris yang judul bagiannya diwarisi dari halaman sebelumnya (mis. SK 79 hlm 186 no 3-7, SK 177 hlm 308 no 5) tidak diubah; baris OCR seperti itu tetap fatal.
+- **Kata teracak pada sel tinggi** di halaman awal lampiran pindaian (mis. SK 10/C hlm 7: "Journal and Translational of Biomedicine Research"). Penyebab diduga, belum terverifikasi: pascaproses menyatukan dua baris visual lalu mengurutkan kata menurut x. Perbaikan ditunda karena butuh uji regresi pada SK 295, 2/C, dan 169. Baris OCR yang tahun "mulai"-nya hilang tetapi tahun "sampai"-nya terbaca diberi flag tidak fatal `mulai_tak_terbaca`.
+- **Aturan laporan OCR:** halaman OCR kecil (< 10 baris) dilaporkan per halaman, tetapi ambang mutu dievaluasi agregat per SK. Aturan ini hanya untuk laporan; data tidak berubah.
+- **Halaman pindaian lain** di 177 (hlm 7-10, 308), 10/C (hlm 7, 545), 230 (hlm 80), 79 (hlm 186), 72 (hlm 198), dan 156 (hlm 197) sudah di-OCR. Hlm 198 SK 72 dan hlm 197 SK 156 kosong. Hlm 80 SK 230 memuat satu baris (no 36 Tunas Nusantara, 2746-5675, Akreditasi Baru Peringkat 6) yang tidak terbaca sebagai baris tabel karena garis vertikalnya terlalu pendek; aturan status `halaman_ocr_tanpa_baris` (halaman OCR sesudah awal lampiran dengan 0 baris padahal OCR membaca >= 10 kata di badan halaman) membuat SK 230 berstatus `sebagian`. Perkiraan baris hilang untuk halaman seperti itu = jumlah token berbentuk eISSN (8 digit atau NNNN-NNN[N/X]) pada kata OCR halaman itu, atau median baris per halaman bila tidak ada token; untuk SK 230 hlm 80 perkiraannya 1. Baris itu calon tambahan manual (rancangan KOREKSI_MANUAL, belum diterapkan).
+- **Halaman pindaian ganda di PDF SK 177.** Hlm 245 (pindaian) adalah salinan hlm 302 (berlapis teks), dan hlm 305 salinan hlm 307 (halaman cetak -295- dan -299-). Kedua halaman dikeluarkan dari `config/sinta/OCR_HALAMAN.csv` dan dicatat di `config/sinta/HALAMAN_DUPLIKAT.csv` (SK, halaman, duplikat_dari, halaman cetak, bukti). Halaman duplikat tidak dibaca, tidak di-OCR, dan tidak dihitung sebagai halaman tanpa teks atau baris hilang. SK 177 kini 2.103 baris; dua baris di batas halaman yang dulu tercampur dengan salinan kini bersih (PSYCHOPEDIA 2580-9598 lolos dari lapisan teks, Jurnal Pendidikan Kreatif 2963-4083 keterangannya utuh).
+- **`awal_lampiran_hilang`.** Bernilai false bila baris bernomor pertama di bagian pertama bernomor 1. Baris sampah judul (tanpa nomor dan tanpa empat digit berurutan di kolom eISSN, mis. judul lampiran yang ikut terbaca OCR) diabaikan. Dengan aturan ini SK 177 hlm 7 tidak lagi dianggap kehilangan awal lampiran, sehingga SK 177 berstatus `lengkap`.
+- **Pencocokan manual oleh pengguna (2026-12-18).** 27 baris dicek ke PDF: 7 baris Peringkat 1 dari 10/C hlm 7 dan 177 hlm 7, ditambah 20 baris sampel acak pertama. 26 eISSN yang lolos digit pengecek benar semua. Satu baris gagal digit pengecek (SK 295 hlm 114 no 173; yang benar 2775-0566, kini terbaca oleh OCR ulang sel). Keterangan 10/C hlm 7 no 2 (Journal of Biomedicine and Translational Research, 2503-2178) teracak; teks yang benar dicatat pengguna sebagai entri contoh KOREKSI_MANUAL (belum diterapkan). Ini hasil 27 baris itu saja, bukan klaim akurasi umum.
+- **OCR pembanding SK 156.** 32 halaman berlapis teks dengan >= 3 baris fatal (`config/sinta/OCR_PEMBANDING.csv`) di-OCR dengan kode dan praproses yang sama. Aturan gabung: baris teks bawaan yang eISSN-nya lolos digit pengecek tidak pernah ditimpa; baris OCR dipakai hanya bila teks bawaan gagal DAN baris OCR lolos digit pengecek tanpa flag fatal (baris itu menjadi `sumber_teks='ocr'` dengan flag non-fatal `dipulihkan_dari_ocr_pembanding`; nilai teks bawaan disimpan di cache sebagai `teks_bawaan_awal`); konflik hanya dilaporkan. Hasil: 333 baris OCR, 33 pulih, 20 tetap gagal, 0 konflik, 9 baris lintas halaman tidak dipulihkan, 5 tak berpasangan, 2 dengan OCR lolos tetapi keterangan fatal. Baris tambahan yang hanya ada di OCR (mis. jurnal kedua dalam baris `gabung_ganda` hlm 134 no 20) tidak ditambahkan. Indo-JC, JRSI, dan Idealog tetap tidak ditemukan.
+- **Dua versi lampiran SK 2/C (K2).** Yang dimuat adalah versi utama (`Surat-Kepdirjen-...`); tidak ada bukti versi utama salah. Isi kedua versi berbeda: 4 jurnal hanya ada di versi utama (Journal of Law and Social Politics 2988-6740, Sharia Economic and Management Business 2774-2679, Law Development Journal 2747-2604 [diverifikasi di PDF utama hlm 20 no 144], Al-Majaalis 2477-8001) dan 3 hanya di versi pembanding (Bustanul Ulum 2988-1994, IJ-ATL 2549-368X, International Journal of Instructional T... 2828-9145). Ketiga jurnal versi pembanding TIDAK dimuat.
+- **SK 2017-2021** hanya diinventaris, tidak masuk master.
+- **Surat pengantar SK 156/C/C3/KPT/2026** butir 6 menulis "296/C/C3/KPT/2026". Nomor yang dipakai adalah nomor badan SK (156).
+
+### Keterangan untuk dashboard
+
+Tampilkan sumber peringkat sebagai: *"Peringkat SINTA menurut SK terbaru yang termuat: `<sk_nomor>`, `<sk_tanggal>`"*. Nilainya diambil dari `mart.v_sinta_peringkat_terkini` (`status_tampil`, `sk_nomor`, `sk_tanggal`, `masih_berlaku`, `bersyarat`, `catatan_pencabutan`, `bergantung_kebijakan_pencabutan`, `mungkin_usang`, `alasan_mungkin_usang`, `tingkat_mungkin_usang`, `perlu_verifikasi`).
+
+- `masih_berlaku` dihitung dari **tahun** akhir masa berlaku terhadap tahun berjalan (bukan tanggal; nomor volume tidak bisa dipetakan ke tanggal). Nilainya NULL bila tahun akhir tidak terbaca atau untuk baris "Tidak Terakreditasi": tampilkan "tidak diketahui", bukan "berlaku".
+- `bergantung_kebijakan_pencabutan = true`: SK sumbernya dicabut penuh, dan peringkat ini hanya tampil karena kebijakan `sebagian`.
+- `perlu_verifikasi = true`: tampilkan sebagai **"perlu verifikasi"**, bukan pasti. Nilainya true bila `tingkat_mungkin_usang = 'tinggi'` (ada SK lebih baru berstatus `belum_terbaca`), atau ada SK lebih baru berstatus `sebagian` dengan `perkiraan_baris_hilang` di atas 5 persen jumlah barisnya. Tingkat `rendah` lainnya tidak ditandai per jurnal; untuk SK sebagian dengan perkiraan 1 sampai 5 persen, tampilkan catatan tingkat dataset dari `mart.v_sinta_cakupan_sk.catatan_dashboard` (mis. "SK 230/E/KPT/2022: sekitar 0,2 persen baris belum terbaca").
+- `mungkin_usang = true` (penanda kasar): ada SK lain berstatus `belum_terbaca`/`sebagian` yang bertanggal lebih baru dari SK sumber. Alasannya (daftar SK tersebut) ada di `alasan_mungkin_usang`. Daftar SK yang termuat beserta status bacanya ada di `raw.sinta_sk_dokumen`; ringkasan per SK (status baca, `cakupan_baris_valid` = persen eISSN sah, baris fatal, `perkiraan_baris_hilang`) ada di `mart.v_sinta_cakupan_sk`. Status `lengkap` saja tidak berarti semua baris terbaca: lihat `cakupan_baris_valid`. Selama ada SK berstatus `sebagian` atau `belum_terbaca`, tambahkan catatan "sebagian SK 2024-2025 belum terbaca (pindaian)".
 
 ## Batasan dan troubleshooting
 
@@ -195,7 +333,7 @@ Exit batch 0 berarti tidak ada kegagalan di antara kandidat yang diproses saat i
 - **Modul tidak ditemukan:** aktifkan environment, jalankan instalasi dari `requirements.txt`, dan gunakan root repository sebagai direktori kerja.
 - **Koneksi/tabel gagal:** periksa layanan, host/port, target database, role, hak tabel/sequence, dan DDL yang sudah diterapkan. Jangan menyalin rahasia ke laporan masalah.
 - **Referensi Excel gagal:** pastikan workbook valid, header `scholar_id` tersedia, dan path benar. Kegagalan referensi satu profil menurunkan verifikasi identitas; kegagalan daftar batch menghentikan batch.
-- **Timeout, CAPTCHA, halaman blokir, atau HTTP 429:** hasil dapat fatal atau parsial. HTTP 429 pada fase detail menghentikan pengambilan detail berikutnya; data daftar yang sudah diperoleh dipertahankan. Hentikan percobaan berulang, beri jeda, lalu tinjau status dan kegagalan. `--headed` membantu pengamatan, bukan jaminan berhasil.
+- **Timeout, CAPTCHA, halaman blokir, HTTP 403, atau HTTP 429:** hasil dapat fatal atau parsial. HTTP 429 pada fase detail menghentikan pengambilan detail berikutnya; data daftar yang sudah diperoleh dipertahankan. Hentikan percobaan berulang, beri jeda, lalu tinjau status dan kegagalan. Setelah pembatasan tercatat, runner menolak berjalan selama cooldown (exit 4, default 7 hari) dan mencetak sisa waktunya; jangan memakai `--paksa` untuk mempercepat. `--headed` membantu pengamatan, bukan jaminan berhasil.
 - **Nama penulis/metadata tidak lengkap:** halaman daftar dapat menampilkan nama terpotong dan halaman detail dapat gagal atau tidak memuat field tertentu. Periksa sumber serta penandanya; jangan mengarang nilai yang hilang.
 - **Fitur lanjutan:** enrichment/backfill, `--load-core`, dan modul indeks jurnal memiliki dampak tersendiri. Tidak dijalankan otomatis oleh alur RAW. Skema Pandera dan flow Prefect belum menjadi validasi/orkestrasi aktif.
 
