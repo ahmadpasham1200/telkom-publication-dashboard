@@ -3731,3 +3731,50 @@ def test_failures_detail_berfase_detail_index_tetap(monkeypatch):
     gagal = envelope["data"]["failures"]
     assert [(f["index"], f["reason"], f["phase"]) for f in gagal] == [
         (1, "detail_fetch_error", "detail")]
+
+
+# ============================================================
+# Pencatat mode run di envelope (gerbang 6, opsi c)
+# ============================================================
+# Kunci data.ambil_detail dan data.mode_ambil hanya MENCATAT mode;
+# perilaku scraping (jumlah permintaan, urutan, jeda, 429/403) tidak
+# berubah. Dipakai run_batch.bukti_status_dari_db sebagai bukti "Sudah".
+
+def test_make_data_kunci_mode_hanya_bila_diberikan():
+    lama = _scrape_mod._make_data("UJI", "Nama", 1, [], [], "d", 1, 0.5)
+    assert "ambil_detail" not in lama and "mode_ambil" not in lama
+    baru = _scrape_mod._make_data("UJI", "Nama", 1, [], [], "d", 1, 0.5,
+                                  ambil_detail=1, mode_ambil="penuh")
+    assert baru["ambil_detail"] is True
+    assert baru["mode_ambil"] == "penuh"
+    assert set(baru) - set(lama) == {"ambil_detail", "mode_ambil"}
+
+
+def test_mode_ambil_tercatat_penuh_dan_incremental(monkeypatch):
+    def page():
+        return _FakePageIncremental(
+            daftar_html=[_html_profil_multi([("Judul A", 1), ("Judul B", 2)])],
+            paket_detail=[(200, _HTML_DETAIL_OK), (200, _HTML_DETAIL_OK)])
+
+    p_penuh = page()
+    penuh, _ = asyncio.run(_jalankan_scrape_incremental(monkeypatch, p_penuh))
+    assert penuh["data"]["ambil_detail"] is True
+    assert penuh["data"]["mode_ambil"] == "penuh"
+    assert set(penuh) == _KUNCI_ENVELOPE
+
+    p_inc = page()
+    inc, _ = asyncio.run(_jalankan_scrape_incremental(
+        monkeypatch, p_inc, {normalisasi_judul("Judul A")}))
+    assert inc["data"]["ambil_detail"] is True
+    assert inc["data"]["mode_ambil"] == "incremental"
+    # Jumlah navigasi detail tetap sama dengan perilaku sebelumnya.
+    assert len(p_penuh.detail_urls) == 2 and len(p_inc.detail_urls) == 1
+
+
+def test_mode_ambil_tercatat_tanpa_detail(monkeypatch):
+    page = _FakePageIncremental(
+        daftar_html=[_html_profil_multi([("Judul A", 1)])], paket_detail=[])
+    envelope, _ = asyncio.run(_jalankan_listing(monkeypatch, page))
+    assert envelope["data"]["ambil_detail"] is False
+    assert envelope["data"]["mode_ambil"] == "tanpa_detail"
+    assert page.detail_urls == []

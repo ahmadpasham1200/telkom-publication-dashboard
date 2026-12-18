@@ -39,7 +39,7 @@ sql/maintenance/   # SQL pemeliharaan manual, terpisah dari inisialisasi
 docs/              # Dokumentasi dan rencana historis; sebagian masih kosong
 ERD/               # Ekspor gambar ERD
 docker/            # Saat ini hanya placeholder .gitkeep
-data dosen/        # Excel dan progress lokal; diabaikan Git
+data/dosen/        # Roster Excel, progress_batch.csv, backup/; diabaikan Git
 compose.yml        # Layanan PostgreSQL 16 dan named volume pg_data
 requirements.txt   # Dependensi runtime dan pengujian dalam satu file
 ```
@@ -143,22 +143,46 @@ Waktu dibandingkan dalam UTC (`scraped_at` disimpan sebagai UTC tanpa zona), seh
 
 ## Scraping batch dari Excel
 
-Sediakan workbook lokal, misalnya `data/dosen/Data dosen.xlsx`. Kolom `scholar_id` wajib ada; gunakan juga header `no`, `nama`, dan opsional `prodi`. Header dibaca tanpa membedakan huruf besar/kecil. Kode memilih `Sheet1` bila tersedia, selain itu sheet pertama. Baris yang seluruhnya kosong dilewati; baris data tanpa ID dicatat `DILEWATI`. Kolom `nama` dan ID menjadi referensi verifikasi identitas, sedangkan `prodi` hanya pelengkap.
+Sediakan workbook lokal di `data/dosen/Data dosen.xlsx` (lokasi default). Kolom `scholar_id` wajib ada; gunakan juga header `no`, `nama`, opsional `prodi`, dan `Status Scraping`. Header dibaca tanpa membedakan huruf besar/kecil. Kode memilih `Sheet1` bila tersedia, selain itu sheet pertama. Baris yang seluruhnya kosong dilewati; baris data tanpa ID dilewati dan hanya dihitung. Kolom `nama` dan ID menjadi referensi verifikasi identitas, sedangkan `prodi` hanya pelengkap.
 
 ```sh
-python src/pipeline/run_batch.py --file "data/dosen/Data dosen.xlsx" --lanjut
+python src/pipeline/run_batch.py --lanjut
 ```
+
+**Roster dan kolom `Status Scraping`.** Default `--file` adalah `data/dosen/Data dosen.xlsx`; bila tidak ada, batch berhenti dengan galat jelas (tidak ada fallback ke `data dosen/`). Batch hanya pernah mengubah sel kolom `Status Scraping` ("Belum"/"Sudah"): tidak ada kolom baru, header dan autofilter tidak diubah, tipe sel lain (termasuk NIP angka atau teks bernol depan) tetap. Bila kolom itu tidak ada, status tidak dibaca maupun ditulis dan semua dosen memakai jalur penuh. Penulisan atomik (berkas sementara di folder yang sama lalu `os.replace`), dan satu backup per batch dibuat di `data/dosen/backup/` tepat sebelum penulisan pertama (10 terbaru disimpan; rotasi hanya menghapus berkas berpola backup roster di folder itu).
+
+Sebelum permintaan apa pun ke Google, batch memeriksa: roster ada; tidak ada `scholar_id` ganda (ditolak, exit 2; hanya nomor baris Excel yang dicetak); roster bisa ditulis (berkas kunci Excel `~$...` di folder yang sama atau izin tulis gagal = exit 6); berkas progres berformat sekarang (format lama = exit 2, berkas tidak diubah); dan tidak ada batch lain (kunci `.run_batch.lock` di folder roster berisi PID; kunci dari proses yang sudah mati diganti dengan peringatan; kunci aktif atau tak terbaca = exit 6). Baris tanpa `scholar_id` dilewati dan hanya dihitung: tidak diberi status, tidak dicatat di progres.
+
+Status "Sudah" ditentukan oleh **bukti** di database target (satu database, sama dengan banner target), bukan oleh hasil run terakhir:
+
+- run baru (envelope mencatat `data.ambil_detail` dan `data.mode_ambil`): `SUCCESS`, `ambil_detail` true, `records_failed` 0, dan mode bukan `incremental`/`tanpa_detail`; asal bukti `mode_tercatat`;
+- run lama (tanpa kunci mode): `SUCCESS`, `records_failed` 0, jumlah baris > 0, dan setiap baris punya `detail_title` tidak kosong; asal bukti `disimpulkan_dari_baris`.
+
+Run incremental `SUCCESS` mempertahankan "Sudah" tetapi bukan bukti awal; run `--tanpa-detail` bukan bukti. Kegagalan sesudahnya (`RATE_LIMITED`, `BLOCKED`, `PARSING_ERROR`, parsial) tidak menurunkan status karena buktinya tetap ada. "Sudah" yang diisi manual tanpa bukti sama sekali diturunkan menjadi "Belum" dengan peringatan berisi jumlahnya, setelah backup dibuat. Gagal membaca bukti = status tidak diubah. Sinkronisasi berjalan di awal batch (setelah pemeriksaan database/cooldown) dan setelah tiap dosen.
+
+```sh
+python src/pipeline/run_batch.py --sinkron-status --dry-run   # hanya jumlah, tidak menulis apa pun
+python src/pipeline/run_batch.py --sinkron-status             # tulis status saja, tanpa scraping
+```
+
+`--dry-run` (hanya bersama `--sinkron-status`) mencetak jumlah Belum menjadi Sudah, Sudah menjadi Belum, baris tanpa `scholar_id`, baris ganda, serta berapa dosen "Sudah" karena mode tercatat dan berapa karena disimpulkan dari baris; tanpa kunci, backup, maupun progres. `--tanpa-sinkron` menjalankan batch tanpa sinkronisasi awal.
+
+Batch berhenti penuh bila satu dosen kena HTTP 429 (exit anak 3) atau run terakhirnya `BLOCKED`; record dosen itu ditulis, sisa antrean tidak diproses maupun dicatat, dan jumlahnya dilaporkan (lanjutkan dengan `--lanjut`). `--maks-dosen N` membatasi jumlah dosen yang diproses (default tanpa batas).
 
 Bentuk modul `python -m src.pipeline.run_batch` juga tersedia. Batch memakai file `--file` sebagai referensi identitas bagi runner satu profil.
 
 | Argumen batch | Perilaku |
 |---|---|
-| `--file` | Wajib: path workbook Excel |
+| `--file` | Path roster Excel, default `data/dosen/Data dosen.xlsx`; tanpa fallback |
+| `--sinkron-status` | Hanya sinkronkan kolom `Status Scraping` dengan bukti di database target; tanpa scraping |
+| `--dry-run` | Bersama `--sinkron-status`: hanya cetak jumlah, tidak menulis apa pun |
+| `--tanpa-sinkron` | Batch tanpa sinkronisasi status di awal |
+| `--maks-dosen` | Proses paling banyak N dosen (N >= 1) setelah `--mulai`/`--lanjut`; default tanpa batas |
 | `--jeda` | Jeda antarprofil dalam detik, default 180; nilai negatif dikoreksi menjadi 0; tidak menjamin terhindar dari pembatasan akses |
 | `--lanjut` | Melewati ID dengan status terminal pada progress |
 | `--ulang` | Mengabaikan filter `--lanjut`; mengulang kandidat setelah filter `--mulai` |
 | `--mulai` | Mulai dari baris data ke-N, 1-based, default 1; bukan nomor baris header Excel |
-| `--progress` | Path CSV, default `data dosen/progress_batch.csv` |
+| `--progress` | Path CSV, default `data/dosen/progress_batch.csv` |
 | `--headed`, `--batch` | Diteruskan ke runner satu profil; `--batch` tetap batas klik per profil |
 | `--tampil` | Baris tabel per profil; default batch 0 |
 | `--tanpa-detail` | Hanya untuk dosen berstatus `belum`; ada kandidat `sudah` = ditolak, exit 2 (lihat di bawah) |
@@ -187,7 +211,7 @@ Lihat pula `raw.scholar_publication` melalui `result_id` dan `raw.scholar_public
 
 Status scraper mencakup `SUCCESS`, `PARTIAL_SUCCESS`, `BLOCKED`, `TIMEOUT`, `NO_DATA`, `PARSING_ERROR`, dan `RATE_LIMITED` (HTTP 429). Profil yang termuat tetapi tanpa satu pun baris publikasi terbaca dicatat `PARSING_ERROR`, bukan `NO_DATA`, karena belum ada penanda profil kosong yang terverifikasi; `error_message` memuat hitungan elemen utama halaman dan judul halaman sebagai bahan diagnosis. Detail atau nama penulis tidak selalu lengkap. Batas `--batch` dapat menghasilkan `PARTIAL_SUCCESS` meskipun `records_failed=0` dan daftar kegagalan kosong, yaitu bila tombol "Tampilkan lainnya" masih tampil dan aktif saat batas tercapai. Bila tombol sudah tidak tampil atau nonaktif, hasilnya tetap lengkap. Setiap entri kegagalan membawa `phase` (`daftar` atau `detail`); baris daftar tanpa judul dicatat sekali per posisi baris walaupun tabel terbaca ulang.
 
-Pada jalur incremental batch (dosen berstatus "Sudah" di roster), pemeriksaan tanpa publikasi baru hanya menjadi `SUCCESS` bila seluruh daftar terbaca sampai habis. Bila daftar terpotong (batas `--batch`, klik "Tampilkan lainnya" gagal, atau baris baru tidak muncul dalam batas waktu), hasilnya `PARTIAL_SUCCESS`, bukan `SUCCESS` maupun `NO_DATA`, karena publikasi baru bisa berada di halaman yang tidak terbaca. Dosen yang hasilnya parsial ditandai "Belum" dengan pemeriksaan "parsial", sehingga run berikutnya memakai jalur penuh dan **mengambil ulang detail semua publikasinya**. Ini menambah jumlah permintaan ke Google Scholar; pertimbangkan hal itu sebelum menjalankan ulang batch.
+Pada jalur incremental batch (dosen berstatus "Sudah" di roster), pemeriksaan tanpa publikasi baru hanya menjadi `SUCCESS` bila seluruh daftar terbaca sampai habis. Bila daftar terpotong (batas `--batch`, klik "Tampilkan lainnya" gagal, atau baris baru tidak muncul dalam batas waktu), hasilnya `PARTIAL_SUCCESS`, bukan `SUCCESS` maupun `NO_DATA`, karena publikasi baru bisa berada di halaman yang tidak terbaca. Hasil parsial dicatat di progres (`catatan`: `pemeriksaan=parsial`) dan tidak menurunkan "Sudah" yang sudah punya bukti; dosen tetap di jalur incremental pada run berikutnya. Bila ingin daftar dibaca ulang penuh, jalankan satu profil secara eksplisit.
 
 Exit code satu profil (`run_pipeline`) pada mode RAW default:
 
@@ -222,12 +246,12 @@ CSV progress memuat `scholar_id`, `nama`, `status`, `exit_code`, dan `waktu`:
 | `OK` | Exit 0 pada mode lanjutan; periksa ringkasan load untuk hasil sebenarnya |
 | `GAGAL_LOAD` | Exit 1 dari runner |
 | `GAGAL_SCRAPE` | Exit 2 dari runner |
-| `DILEWATI` | Baris tanpa ID profil |
+| `DILEWATI` | Hanya di berkas progres lama (baris tanpa ID kini tidak dicatat) |
 | `GAGAL` | Kegagalan lain |
 
 `--lanjut` melewati `OK`, `OK_RAW`, `GAGAL_LOAD`, `GAGAL_SCRAPE`, dan `DILEWATI`; jadi bukan otomatis mencoba ulang semua kegagalan. `GAGAL` tidak terminal. Untuk melengkapi profil parsial atau mencoba ulang profil gagal, jalankan satu profil secara eksplisit. `--ulang` dapat mengulang banyak profil dan menghasilkan run baru; tinjau daftar terlebih dahulu. Jangan mengedit/menyimpan ulang CSV dengan Excel saat proses berjalan.
 
-Exit batch 0 berarti tidak ada kegagalan di antara kandidat yang diproses saat itu; status lama yang dilewati tidak dihitung ulang. Exit 1 berarti ada kegagalan (juga dipakai ketika batch berhenti karena HTTP 429 dari salah satu dosen), 2 berarti daftar tidak terbaca, 4 berarti cooldown aktif, 5 berarti database tidak siap, dan 130 berarti interupsi. Pemeriksaan awal dijalankan sekali sebelum Excel atau progress disentuh, lalu diulang sebelum tiap dosen (termasuk jalur incremental). Exit 4/5 menghentikan seluruh batch; dosen yang terkena tidak dicatat di progress (bukan `GAGAL_SCRAPE`) dan status rosternya tidak diubah. `--cooldown-jam` dan `--paksa` tersedia juga di batch dan diteruskan ke tiap dosen. Ringkasan batch juga mencoba membaca RAW untuk kandidat sukses; pembacaan tambahan ini bukan bukti kelengkapan.
+Exit batch 0 berarti tidak ada kegagalan di antara kandidat yang diproses saat itu; status lama yang dilewati tidak dihitung ulang. Exit 1 berarti ada kegagalan (juga dipakai ketika batch berhenti karena HTTP 429 atau `BLOCKED` dari salah satu dosen), 2 berarti daftar tidak terbaca, `scholar_id` ganda, atau progres format lama, 4 berarti cooldown aktif, 5 berarti database tidak siap, 6 berarti roster tidak bisa ditulis atau batch lain sedang berjalan, dan 130 berarti interupsi. Pemeriksaan awal dijalankan sekali sebelum Excel atau progress ditulis, lalu diulang sebelum tiap dosen (termasuk jalur incremental). Exit 4/5 menghentikan seluruh batch; dosen yang terkena tidak dicatat di progress (bukan `GAGAL_SCRAPE`) dan status rosternya tidak diubah. `--cooldown-jam` dan `--paksa` tersedia juga di batch dan diteruskan ke tiap dosen. Ringkasan batch juga mencoba membaca RAW untuk kandidat sukses; pembacaan tambahan ini bukan bukti kelengkapan.
 
 ## Master peringkat akreditasi SINTA dari SK (luring)
 

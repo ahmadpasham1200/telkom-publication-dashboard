@@ -177,32 +177,37 @@ python -m src.pipeline.run_pipeline --id SCHOLAR_ID_ANDA --referensi-dosen "data
 ### 6.1 Perintah utama
 
 ```sh
-python src/pipeline/run_batch.py --file "data/dosen/Data dosen.xlsx" --lanjut
+python src/pipeline/run_batch.py --lanjut
 ```
 
-Bentuk modul juga tersedia:
+Tanpa `--file`, roster default `data/dosen/Data dosen.xlsx` dipakai; bila tidak ada, batch berhenti dengan galat jelas (tidak ada fallback ke `data dosen/`). Bentuk modul juga tersedia:
 
 ```sh
-python -m src.pipeline.run_batch --file "data/dosen/Data dosen.xlsx" --lanjut
+python -m src.pipeline.run_batch --lanjut
 ```
 
 Batch memanggil runner satu profil secara berurutan, bukan paralel. File `--file` otomatis menjadi referensi identitas setiap profil. Contoh pengaturan tambahan:
 
 ```sh
 python src/pipeline/run_batch.py --file "data/dosen/Data dosen.xlsx" --lanjut --jeda 15 --batch 5 --tampil 0
-python src/pipeline/run_batch.py --file "data/dosen/Data dosen.xlsx" --lanjut --mulai 10 --progress "data dosen/progress_batch.csv"
+python src/pipeline/run_batch.py --file "data/dosen/Data dosen.xlsx" --lanjut --mulai 10 --maks-dosen 20
+python src/pipeline/run_batch.py --sinkron-status --dry-run
 ```
 
 Nilai jeda pada contoh bukan jaminan akses diterima. Selalu berhenti bila layanan membatasi akses.
 
 | Opsi batch | Perilaku aktual |
 |---|---|
-| `--file` | Wajib; workbook daftar dan referensi identitas. |
+| `--file` | Default `data/dosen/Data dosen.xlsx`; workbook daftar dan referensi identitas. Tanpa fallback. |
+| `--sinkron-status` | Hanya sinkronkan kolom `Status Scraping` dengan bukti di database target, tanpa scraping (bagian 6.3). |
+| `--dry-run` | Bersama `--sinkron-status`: hanya mencetak jumlah, tidak menulis apa pun. |
+| `--tanpa-sinkron` | Batch tanpa sinkronisasi status di awal. |
+| `--maks-dosen` | Proses paling banyak N dosen (N >= 1) setelah `--mulai`/`--lanjut`; default tanpa batas. |
 | `--lanjut` | Melewati ID dengan status terminal pada progress. |
 | `--ulang` | Mengabaikan filter terminal `--lanjut`; filter `--mulai` tetap berlaku. |
 | `--mulai` | Baris data ke-N, 1-based; default 1. Bukan nomor header Excel. Nilai di bawah 1 dikoreksi menjadi 1. |
 | `--jeda` | Jeda antarprofil, default 180 detik; nilai negatif dikoreksi menjadi 0. Jangan memakai 0 untuk mempercepat akses berlebihan. |
-| `--progress` | Default `data dosen/progress_batch.csv`. Gunakan lokasi yang dapat ditulis dan jangan menimpa catatan yang masih diperlukan. |
+| `--progress` | Default `data/dosen/progress_batch.csv`. Gunakan lokasi yang dapat ditulis dan jangan menimpa catatan yang masih diperlukan. |
 | `--headed` | Diteruskan ke runner satu profil. |
 | `--batch` | Diteruskan sebagai batas putaran daftar per profil; jika tidak diisi, memakai default runner 60. |
 | `--tampil` | Baris tabel per profil; default batch 0. |
@@ -218,11 +223,33 @@ Nilai jeda pada contoh bukan jaminan akses diterima. Selalu berhenti bila layana
 
 ### 6.2 Progress, melanjutkan, dan mengulang
 
-CSV memuat `scholar_id`, `nama`, `status`, `exit_code`, dan `waktu`. `tulis_progress()` menambahkan baris dan melakukan flush. `baca_progress()` memakai catatan terakhir per ID. Pembaca menangani pemisah koma/titik koma per baris; baris rusak dapat diabaikan dan akibatnya profil tidak dikenali sebagai selesai. Jangan menyimpan ulang CSV lewat Excel saat proses berjalan.
+CSV memuat `scholar_id`, `status`, `last_check_utc` (UTC), `last_result` (status run terakhir, mis. `SUCCESS` atau `BLOCKED`), dan `catatan` (exit code, jalur, pemeriksaan, asal bukti status roster); tanpa nama atau NIP. Berkas berformat lama (header `scholar_id,nama,status,exit_code,waktu`) tidak ditambahi baris: batch berhenti dengan exit 2 sampai berkas itu dipindahkan atau `--progress` lain diberikan. Baris tanpa `scholar_id` tidak dicatat. `tulis_progress()` menambahkan baris dan melakukan flush. `baca_progress()` memakai catatan terakhir per ID. Pembaca menangani pemisah koma/titik koma per baris; baris rusak dapat diabaikan dan akibatnya profil tidak dikenali sebagai selesai. Jangan menyimpan ulang CSV lewat Excel saat proses berjalan.
 
-Status terminal yang dilewati `--lanjut` adalah **`OK`, `OK_RAW`, `GAGAL_LOAD`, `GAGAL_SCRAPE`, dan `DILEWATI`**. `GAGAL` tidak terminal. Jadi `--lanjut` bukan perintah untuk mencoba ulang semua kegagalan. Hasil parsial yang dicatat `OK_RAW` juga dilewati.
+Status terminal yang dilewati `--lanjut` adalah **`OK`, `OK_RAW`, `GAGAL_LOAD`, `GAGAL_SCRAPE`, dan `DILEWATI`** (yang terakhir hanya ada di berkas lama). `GAGAL` tidak terminal. Jadi `--lanjut` bukan perintah untuk mencoba ulang semua kegagalan. Hasil parsial yang dicatat `OK_RAW` juga dilewati.
 
 Untuk satu profil yang perlu diperiksa ulang, lebih terarah menjalankan perintah satu profil setelah penyebab masalah ditangani. `--ulang` dapat mengulang banyak kandidat setelah filter `--mulai`, menghasilkan run baru, dan menambah beban layanan. Jangan langsung menggunakannya hanya karena sebagian metadata kosong. Hentikan batch dengan Ctrl+C bila diperlukan; profil yang sedang diproses perlu diperiksa kembali sebelum dilanjutkan.
+
+### 6.3 Roster, status, kunci, dan backup
+
+Default `--file` adalah `data/dosen/Data dosen.xlsx`; bila tidak ada, batch berhenti dengan galat jelas (tidak ada fallback ke `data dosen/`). Batch hanya pernah mengubah sel kolom `Status Scraping` ("Belum"/"Sudah"): tidak ada kolom baru, header dan autofilter tidak diubah, tipe sel lain (termasuk NIP angka atau teks bernol depan) tetap. Bila kolom itu tidak ada, status tidak dibaca maupun ditulis dan semua dosen memakai jalur penuh. Penulisan atomik (berkas sementara di folder yang sama lalu `os.replace`), dan satu backup per batch dibuat di `data/dosen/backup/` tepat sebelum penulisan pertama (10 terbaru disimpan; rotasi hanya menghapus berkas berpola backup roster di folder itu).
+
+Sebelum permintaan apa pun ke Google, batch memeriksa: roster ada; tidak ada `scholar_id` ganda (ditolak, exit 2; hanya nomor baris Excel yang dicetak); roster bisa ditulis (berkas kunci Excel `~$...` di folder yang sama atau izin tulis gagal = exit 6); berkas progres berformat sekarang (format lama = exit 2, berkas tidak diubah); dan tidak ada batch lain (kunci `.run_batch.lock` di folder roster berisi PID; kunci dari proses yang sudah mati diganti dengan peringatan; kunci aktif atau tak terbaca = exit 6). Baris tanpa `scholar_id` dilewati dan hanya dihitung: tidak diberi status, tidak dicatat di progres.
+
+Status "Sudah" ditentukan oleh **bukti** di database target (satu database, sama dengan banner target), bukan oleh hasil run terakhir:
+
+- run baru (envelope mencatat `data.ambil_detail` dan `data.mode_ambil`): `SUCCESS`, `ambil_detail` true, `records_failed` 0, dan mode bukan `incremental`/`tanpa_detail`; asal bukti `mode_tercatat`;
+- run lama (tanpa kunci mode): `SUCCESS`, `records_failed` 0, jumlah baris > 0, dan setiap baris punya `detail_title` tidak kosong; asal bukti `disimpulkan_dari_baris`.
+
+Run incremental `SUCCESS` mempertahankan "Sudah" tetapi bukan bukti awal; run `--tanpa-detail` bukan bukti. Kegagalan sesudahnya (`RATE_LIMITED`, `BLOCKED`, `PARSING_ERROR`, parsial) tidak menurunkan status karena buktinya tetap ada. "Sudah" yang diisi manual tanpa bukti sama sekali diturunkan menjadi "Belum" dengan peringatan berisi jumlahnya, setelah backup dibuat. Gagal membaca bukti = status tidak diubah. Sinkronisasi berjalan di awal batch (setelah pemeriksaan database/cooldown) dan setelah tiap dosen.
+
+```sh
+python src/pipeline/run_batch.py --sinkron-status --dry-run   # hanya jumlah, tidak menulis apa pun
+python src/pipeline/run_batch.py --sinkron-status             # tulis status saja, tanpa scraping
+```
+
+`--dry-run` (hanya bersama `--sinkron-status`) mencetak jumlah Belum menjadi Sudah, Sudah menjadi Belum, baris tanpa `scholar_id`, baris ganda, serta berapa dosen "Sudah" karena mode tercatat dan berapa karena disimpulkan dari baris; tanpa kunci, backup, maupun progres. `--tanpa-sinkron` menjalankan batch tanpa sinkronisasi awal.
+
+Batch berhenti penuh bila satu dosen kena HTTP 429 (exit anak 3) atau run terakhirnya `BLOCKED`; record dosen itu ditulis, sisa antrean tidak diproses maupun dicatat, dan jumlahnya dilaporkan (lanjutkan dengan `--lanjut`). `--maks-dosen N` membatasi jumlah dosen yang diproses (default tanpa batas).
 
 ## 7. Alur internal aktual dan diagram
 

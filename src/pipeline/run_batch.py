@@ -9,20 +9,27 @@ beres.
 
 Alur
 ----
-    1. Baca daftar dosen dari Excel (--file). Kolom `scholar_id`
-       wajib ada; baris dengan scholar_id kosong tidak bisa
-       diproses.
-    2. Baris tanpa scholar_id dicatat DILEWATI di file progress
-       dan TIDAK PERNAH dikirim ke scraper.
-    3. Terapkan --mulai (potong baris awal) dan --lanjut (lewati
-       yang statusnya sudah terminal di progress).
+    0. Sebelum permintaan apa pun ke Google: roster (--file, default
+       data/dosen/Data dosen.xlsx, tanpa fallback) harus ada, tanpa
+       scholar_id ganda, bisa ditulis (tidak dibuka Excel), berkas
+       progres berformat sekarang, dan tidak ada batch lain (kunci
+       .run_batch.lock di folder roster). Lalu pemeriksaan database/
+       cooldown, lalu sinkronisasi kolom `Status Scraping` dengan bukti
+       di database target (lihat bagian KOLOM STATUS ROSTER).
+    1. Baca daftar dosen dari Excel. Kolom `scholar_id` wajib ada.
+    2. Baris tanpa scholar_id hanya dihitung: tidak dikirim ke
+       scraper, tidak diberi status, tidak dicatat di progres.
+    3. Terapkan --mulai (potong baris awal), --lanjut (lewati
+       yang statusnya sudah terminal di progress), dan --maks-dosen.
     4. Panggil run_pipeline.main(["--id", <uid>, ...]) per dosen.
        Setiap panggilan = 1 browser Playwright + 1 koneksi DB, dan
        tiap dosen ATOMIC: loader commit raw dulu lalu core, jadi
        kegagalan satu dosen tidak mempengaruhi dosen lain.
-    5. Hasil tiap dosen langsung di-append + flush ke progress CSV.
-    6. Ringkasan: total, dilewati, sukses, gagal, plus daftar
-       dosen yang GAGAL saja.
+    5. Hasil tiap dosen langsung di-append + flush ke progress CSV
+       (scholar_id, status, last_check_utc, last_result, catatan; tanpa
+       nama atau NIP) dan sel `Status Scraping` diperbarui menurut bukti.
+    6. Ringkasan: total, dilewati, sukses, gagal, sisa antrean yang
+       tidak diproses, plus daftar dosen yang GAGAL saja.
 
 Kenapa file progress di-flush setiap baris
 ------------------------------------------
@@ -38,12 +45,19 @@ Exit code (main() mengembalikan int)
     1   = ada minimal satu dosen gagal (GAGAL_LOAD / GAGAL_SCRAPE /
           GAGAL).
     2   = gagal membaca daftar (file tidak ada / kolom scholar_id
-          tidak ada).
+          tidak ada), scholar_id ganda, atau berkas progres format lama.
     4   = cooldown aktif: HTTP 429 / blokir tercatat kurang dari
           --cooldown-jam jam lalu (default 168). Pesan menyebut sisa
           waktu cooldown.
     5   = database tidak siap (pemeriksaan awal gagal).
+    6   = roster tidak bisa ditulis (berkas kunci Excel ~$, izin) atau
+          batch lain sedang berjalan.
     130 = KeyboardInterrupt; ringkasan tetap dicetak.
+
+Batch BERHENTI PENUH bila satu dosen kena HTTP 429 (exit anak 3) atau
+run terakhirnya BLOCKED; record dosen itu ditulis, sisa antrean tidak
+diproses dan tidak dicatat (jumlahnya dilaporkan; lanjutkan nanti
+dengan --lanjut).
 
 Kode 4/5 diperiksa sekali di awal batch (sebelum Excel/progress
 disentuh) dan diulang sebelum tiap dosen. Bila muncul di tengah
@@ -61,12 +75,13 @@ yang bocor dari run_pipeline.main -> GAGAL. SystemExit (dilempar
 argparse lewat sys.exit, dan BUKAN Exception) juga ditangkap per
 dosen di loop - lihat blok `except SystemExit` - supaya satu dosen
 yang gagal parse tidak mematikan seluruh batch. Status DILEWATI
-dipakai untuk baris tanpa profil.
+hanya ada di berkas progres lama (baris tanpa profil kini tidak dicatat).
 
 Cara menjalankan
 ----------------
-    python src/pipeline/run_batch.py --file "data/dosen/Data dosen.xlsx"
-    python src/pipeline/run_batch.py --file ... --lanjut --jeda 10
+    python src/pipeline/run_batch.py            (roster default)
+    python src/pipeline/run_batch.py --sinkron-status --dry-run
+    python src/pipeline/run_batch.py --lanjut --jeda 10 --maks-dosen 20
     python src/pipeline/run_batch.py --file ... --mulai 50 --ulang
     python src/pipeline/run_batch.py --file ... --load-core
 
@@ -117,9 +132,14 @@ from src.pipeline import run_pipeline  # noqa: E402
 # KONSTANTA PROGRESS
 # ============================================================
 
-# Header file progress. Jangan diubah seenaknya: file yang sudah
-# ada di lapangan harus tetap terbaca oleh baca_progress().
-KOLOM_PROGRESS = ["scholar_id", "nama", "status", "exit_code", "waktu"]
+# Header file progress (tanpa nama atau NIP). `status` = status batch
+# (OK_RAW, GAGAL_SCRAPE, ...); `last_result` = status run terakhir
+# (SUCCESS, RATE_LIMITED, ...); `catatan` = exit code, jalur,
+# pemeriksaan, dan asal bukti status roster. Berkas progres berformat
+# lama (header lain) tidak ditambahi baris: batch berhenti dengan
+# pesan jelas (lihat periksa_header_progress).
+KOLOM_PROGRESS = ["scholar_id", "status", "last_check_utc", "last_result",
+                  "catatan"]
 
 STATUS_OK = "OK"
 STATUS_OK_RAW = "OK_RAW"
@@ -136,7 +156,8 @@ STATUS_TERMINAL = frozenset({
     STATUS_DILEWATI,
 })
 
-DEFAULT_PROGRESS = "data dosen/progress_batch.csv"
+DEFAULT_ROSTER = "data/dosen/Data dosen.xlsx"
+DEFAULT_PROGRESS = "data/dosen/progress_batch.csv"
 
 # Pemetaan exit code run_pipeline.main() -> status progress.
 # 130 sengaja tidak ada di sini: artinya interupsi, dan interupsi
@@ -270,9 +291,10 @@ def baca_daftar(file_path: str) -> list:
         idx_no = judul.index("no") if "no" in judul else 0
         idx_nama = judul.index("nama") if "nama" in judul else 1
         idx_prodi = judul.index("prodi") if "prodi" in judul else None
+        # Hanya kolom kanonis `Status Scraping` (tidak ada fallback ke
+        # kolom `status`; roster tidak pernah diberi kolom baru).
         idx_status = (judul.index("status scraping")
-                      if "status scraping" in judul else
-                      judul.index("status") if "status" in judul else None)
+                      if "status scraping" in judul else None)
 
         def _sel(baris, idx):
             if idx is None or idx >= len(baris):
@@ -314,17 +336,55 @@ def baca_daftar(file_path: str) -> list:
 # KOLOM STATUS ROSTER (Excel)
 # ============================================================
 #
-# Roster Excel ("Data dosen.xlsx") dipakai sebagai sumber mode
-# per dosen: kolom `Status Scraping` berisi "Belum"/"Sudah". Dosen "sudah"
-# diproses INCREMENTAL (hanya publikasi baru), dosen lain lewat
-# jalur awal (run_pipeline penuh). Dua fungsi di bawah menulis
-# kolom itu tanpa pernah menyentuh kolom/data lain.
+# Roster Excel (default data/dosen/Data dosen.xlsx) menjadi sumber mode
+# per dosen lewat kolom `Status Scraping` ("Belum"/"Sudah"): dosen
+# "Sudah" diproses INCREMENTAL (hanya publikasi baru), dosen lain lewat
+# jalur awal (run_pipeline penuh).
+#
+# Aturan tulis (keputusan pengguna):
+#   - HANYA sel kolom `Status Scraping` yang boleh berubah. Tidak ada
+#     kolom baru dan header tidak pernah diganti; bila kolom itu tidak
+#     ada, status tidak ditulis sama sekali (peringatan).
+#   - Baris tanpa scholar_id tidak diberi status.
+#   - Penulisan atomik (berkas sementara di folder yang sama lalu
+#     os.replace) dan satu backup per batch sebelum penulisan pertama.
+#
+# Aturan status (bukti di database target):
+#   "Sudah" bila ada minimal satu run bukti untuk scholar_id itu:
+#     * run BARU (data.ambil_detail tercatat): SUCCESS, ambil_detail
+#       true, mode_ambil bukan incremental/tanpa_detail, records_failed
+#       0 -> asal bukti "mode_tercatat";
+#     * run LAMA (tanpa kunci mode): SUCCESS, records_failed 0, baris
+#       > 0, dan SETIAP baris punya detail_title tidak kosong -> asal
+#       bukti "disimpulkan_dari_baris".
+#   Run incremental atau tanpa_detail bukan bukti. Kegagalan sesudah
+#   bukti TIDAK menurunkan status (buktinya tetap ada); "Sudah" tanpa
+#   bukti sama sekali diturunkan menjadi "Belum" dengan peringatan.
+
+NAMA_KOLOM_STATUS = "Status Scraping"
+STATUS_SUDAH = "Sudah"
+STATUS_BELUM = "Belum"
+BUKTI_MODE = "mode_tercatat"
+BUKTI_BARIS = "disimpulkan_dari_baris"
+
+#: Kode keluar: roster atau kunci batch tidak memungkinkan penulisan
+#: (berkas kunci Excel, izin tulis, proses lain sedang berjalan).
+EXIT_ROSTER = 6
+
+NAMA_KUNCI_BATCH = ".run_batch.lock"
+FOLDER_BACKUP = "backup"
+JUMLAH_BACKUP = 10
+
+
+class RosterError(Exception):
+    """Roster tidak bisa dipakai/ditulis; pesan sudah jelas untuk user."""
+
 
 def _pilih_sheet(wb):
     """Sheet roster: Sheet1 kalau ada, else sheet pertama.
 
-    Sama dengan pilihan baca_daftar, supaya kolom yang ditulis di
-    sini pasti dibaca oleh baca_daftar.
+    Sama dengan pilihan baca_daftar, supaya sel yang ditulis di sini
+    pasti dibaca oleh baca_daftar.
     """
     if "Sheet1" in wb.sheetnames:
         return wb["Sheet1"]
@@ -347,176 +407,391 @@ def _header_map(ws):
     return hasil
 
 
-def pastikan_kolom_status(path, url=None):
-    """Sinkronkan kolom kanonis ke status RAW terbaru per scholar_id.
+def periksa_roster(path):
+    """Baca struktur roster (tanpa menulis). Kembalikan dict:
 
-    Header lama `status` diubah namanya bila kolom kanonis belum ada.
-    Kegagalan query RAW tidak mengubah status dosen yang memiliki ID.
-    Baris tanpa scholar_id ditetapkan `Belum`.
+    `ada_kolom_status`, `baris` (list (nomor baris Excel, scholar_id,
+    nilai status apa adanya)), `tanpa_id` (jumlah baris data tanpa
+    scholar_id), `ganda` (list nomor baris Excel yang scholar_id-nya
+    muncul lebih dari sekali). Baris yang seluruhnya kosong diabaikan.
+    Melempar RosterError bila berkas tidak ada/tidak terbaca atau kolom
+    scholar_id tidak ada.
     """
+    p = Path(path)
+    if not p.is_file():
+        raise RosterError(
+            "Roster tidak ditemukan: {}. Tidak ada fallback ke lokasi lain "
+            "(termasuk \"data dosen/\"); berikan --file yang benar.".format(p))
     try:
-        wb = load_workbook(str(path))
+        wb = load_workbook(str(p), read_only=True, data_only=True)
     except Exception as exc:
-        print("  (peringatan) Tidak bisa membuka {} untuk inisialisasi "
-              "kolom status: {}: {}".format(
-                  path, type(exc).__name__, exc))
-        return
-
+        raise RosterError("Roster {} tidak bisa dibaca sebagai Excel: {}".format(
+            p, type(exc).__name__)) from exc
     try:
         ws = _pilih_sheet(wb)
-        header = _header_map(ws)
-        idx_scholar = header.get("scholar_id")
-        if idx_scholar is None:
-            # Tanpa kolom scholar_id tidak ada baris yang bisa
-            # diinisialisasi; baca_daftar nanti yang melaporkan
-            # kolom wajib itu hilang (exit 2).
-            return
-
-        kolom_bebas = 1 + max(header.values())
-        kolom_status = header.get("status scraping")
-        if kolom_status is None and "status" in header:
-            kolom_status = header["status"]
-            ws.cell(row=1, column=kolom_status, value="Status Scraping")
-        elif kolom_status is not None and "status" in header:
-            # Pertahankan kolom lama, tetapi keluarkan dari nama kanonis.
-            ws.cell(row=1, column=header["status"],
-                    value="Status Scraping (legacy)")
-        elif kolom_status is None:
-            kolom_status = kolom_bebas
-            ws.cell(row=1, column=kolom_status, value="Status Scraping")
-            kolom_bebas += 1
-        if "pemeriksaan" in header:
-            kolom_pemeriksaan = header["pemeriksaan"]
-        else:
-            kolom_pemeriksaan = kolom_bebas
-            ws.cell(row=1, column=kolom_pemeriksaan, value="pemeriksaan")
-
-        # Satu query untuk semua ID, lalu sinkronkan status run terbaru.
-        scholar_ids = []
-        for r_idx in range(2, ws.max_row + 1):
-            sid = _teks_nilai(ws.cell(row=r_idx, column=idx_scholar).value)
-            if sid:
-                scholar_ids.append(sid)
-
-        statistik = None
-        if scholar_ids:
-            try:
-                statistik = _statistik_dari_db(scholar_ids, url=url)
-            except Exception as exc:
-                print("  (peringatan) Tidak bisa membaca status RAW "
-                      "terbaru; status dosen ber-ID tidak diubah: {}: {}"
-                      .format(type(exc).__name__, _sensor(exc, url)))
-
-        for r_idx in range(2, ws.max_row + 1):
-            sid = _teks_nilai(ws.cell(row=r_idx, column=idx_scholar).value)
+        baris_iter = ws.iter_rows(values_only=True)
+        header = next(baris_iter, None) or ()
+        judul = [("" if c is None else str(c).strip().lower()) for c in header]
+        if "scholar_id" not in judul:
+            raise RosterError("Kolom `scholar_id` tidak ada di roster {}.".format(p))
+        i_sid = judul.index("scholar_id")
+        nama_status = NAMA_KOLOM_STATUS.lower()
+        i_status = judul.index(nama_status) if nama_status in judul else None
+        baris, tanpa_id, per_id = [], 0, {}
+        for nomor, isi in enumerate(baris_iter, start=2):
+            if all(c is None or str(c).strip() == "" for c in isi):
+                continue
+            sid = _teks_nilai(isi[i_sid] if i_sid < len(isi) else None)
             if not sid:
-                ws.cell(row=r_idx, column=kolom_status, value="Belum")
-            elif statistik is not None:
-                terbaru = statistik.get(sid, {}).get("status_run")
-                ws.cell(row=r_idx, column=kolom_status,
-                        value="Sudah" if terbaru == "SUCCESS" else "Belum")
-            if _teks_nilai(ws.cell(
-                    row=r_idx, column=kolom_pemeriksaan).value) == "":
-                ws.cell(row=r_idx, column=kolom_pemeriksaan,
-                        value="belum_diperiksa")
-
-        try:
-            wb.save(str(path))
-        except OSError as exc:
-            # PermissionError turunan OSError; file terbuka di Excel
-            # adalah kasus paling umum. Batch tetap jalan; kolom
-            # status hanya belum terinisialisasi.
-            print("  (peringatan) Tidak bisa menyimpan {} (mis. file "
-                  "terbuka di Excel): {}".format(path, exc))
+                tanpa_id += 1
+                continue
+            status = (isi[i_status] if i_status is not None and i_status < len(isi)
+                      else None)
+            baris.append((nomor, sid, status))
+            per_id.setdefault(sid, []).append(nomor)
+        ganda = sorted(n for nomor in per_id.values() if len(nomor) > 1 for n in nomor)
+        return {"ada_kolom_status": i_status is not None, "baris": baris,
+                "tanpa_id": tanpa_id, "ganda": ganda}
     finally:
         wb.close()
 
 
-def ubah_status_excel(path, scholar_id, status=None, pemeriksaan=None):
-    """Ubah sel status/pemeriksaan SATU dosen di roster Excel.
+def _nama_kunci_excel(p):
+    """Nama berkas kunci Excel yang mungkin untuk roster `p`."""
+    return {"~$" + p.name, "~$" + p.name[2:]}
 
-    Mencari baris dengan scholar_id yang cocok (strip), menulis sel
-    kolom `status` dan/atau `pemeriksaan` (kolom dibuat bila belum
-    ada dan nilainya diberikan), lalu save. Kolom dan data lain
-    tidak disentuh. Return True bila berhasil; False bila file
-    tidak bisa ditulis (peringatan dicetak, batch lanjut) atau
-    scholar_id tidak ditemukan.
+
+def periksa_roster_bisa_ditulis(path):
+    """Pastikan roster bisa ditulis SEBELUM menyentuh Google.
+
+    Gagal (RosterError) bila: berkas tidak ada; berkas kunci Excel
+    (`~$...`) ada di folder yang sama (roster sedang dibuka Excel);
+    berkas tidak bisa dibuka untuk ditulis (PermissionError); atau
+    folder tidak bisa ditulisi berkas sementara. Tidak mengubah isi
+    roster.
     """
-    if status is None and pemeriksaan is None:
-        return True
-
+    import tempfile
+    p = Path(path)
+    if not p.is_file():
+        raise RosterError(
+            "Roster tidak ditemukan: {}. Tidak ada fallback ke lokasi lain "
+            "(termasuk \"data dosen/\").".format(p))
+    for nama in sorted(_nama_kunci_excel(p)):
+        if (p.parent / nama).exists():
+            raise RosterError(
+                "Roster sedang dibuka Excel (berkas kunci {} ada di {}). "
+                "Tutup Excel lalu ulangi; tidak ada scraping yang dijalankan."
+                .format(nama, p.parent))
     try:
-        wb = load_workbook(str(path))
-    except Exception as exc:
-        print("  (peringatan) Tidak bisa membuka {}: {}: {}".format(
-            path, type(exc).__name__, exc))
+        with open(p, "r+b"):
+            pass
+    except OSError as exc:
+        raise RosterError(
+            "Roster {} tidak bisa ditulis ({}): mungkin sedang dibuka "
+            "aplikasi lain. Tidak ada scraping yang dijalankan.".format(
+                p, type(exc).__name__)) from exc
+    try:
+        with tempfile.NamedTemporaryFile(dir=str(p.parent), prefix=".cek_tulis_"):
+            pass
+    except OSError as exc:
+        raise RosterError("Folder {} tidak bisa ditulisi ({}).".format(
+            p.parent, type(exc).__name__)) from exc
+
+
+def simpan_atomik(wb, path):
+    """Simpan workbook ke berkas sementara di folder yang sama, muat
+    ulang untuk verifikasi, lalu os.replace ke `path`. Bila gagal di
+    titik mana pun, berkas asli tidak tersentuh dan berkas sementara
+    dihapus."""
+    import os
+    import tempfile
+    p = Path(path)
+    fd, sementara = tempfile.mkstemp(dir=str(p.parent), prefix=".tulis_roster_",
+                                     suffix=p.suffix)
+    os.close(fd)
+    try:
+        wb.save(sementara)
+        uji = load_workbook(sementara, read_only=True)
+        uji.close()
+        os.replace(sementara, str(p))
+    except BaseException:
+        try:
+            os.remove(sementara)
+        except OSError:
+            pass
+        raise
+
+
+def _pola_backup(p):
+    import re
+    return re.compile(r"^" + re.escape(p.stem) + r"\.(\d{8}-\d{6})(?:-(\d+))?"
+                      + re.escape(p.suffix) + r"$")
+
+
+def buat_backup(path, jumlah_simpan=JUMLAH_BACKUP, sekarang=None):
+    """Salin roster ke <folder roster>/backup/<stem>.YYYYmmdd-HHMMSS<ext>
+    lalu simpan hanya `jumlah_simpan` backup terbaru. Penghapusan
+    HANYA untuk berkas berpola backup roster ini di folder itu."""
+    import shutil
+    p = Path(path)
+    folder = p.parent / FOLDER_BACKUP
+    folder.mkdir(parents=True, exist_ok=True)
+    cap = (sekarang or datetime.now()).strftime("%Y%m%d-%H%M%S")
+    tujuan = folder / "{}.{}{}".format(p.stem, cap, p.suffix)
+    n = 1
+    while tujuan.exists():
+        tujuan = folder / "{}.{}-{}{}".format(p.stem, cap, n, p.suffix)
+        n += 1
+    shutil.copy2(str(p), str(tujuan))
+    pola = _pola_backup(p)
+    ada = []
+    for f in folder.iterdir():
+        m = pola.match(f.name)
+        if m and f.is_file():
+            ada.append(((m.group(1), int(m.group(2) or 0)), f))
+    ada.sort()
+    for _, f in ada[:-jumlah_simpan] if jumlah_simpan > 0 else ada:
+        f.unlink()
+    return tujuan
+
+
+class PenulisRoster:
+    """Penulis sel `Status Scraping` untuk satu batch: backup dibuat
+    sekali, tepat sebelum penulisan pertama."""
+
+    def __init__(self, path, jumlah_backup=JUMLAH_BACKUP):
+        self.path = Path(path)
+        self.jumlah_backup = jumlah_backup
+        self.backup = None
+
+    def tulis(self, perubahan):
+        """`perubahan`: {nomor baris Excel: nilai baru}. Tidak menulis
+        apa pun bila kosong. Melempar RosterError bila kolom status
+        tidak ada; galat simpan diteruskan (berkas asli tetap utuh)."""
+        if not perubahan:
+            return 0
+        if self.backup is None:
+            self.backup = buat_backup(self.path, self.jumlah_backup)
+        wb = load_workbook(str(self.path))
+        try:
+            ws = _pilih_sheet(wb)
+            kolom = _header_map(ws).get(NAMA_KOLOM_STATUS.lower())
+            if kolom is None:
+                raise RosterError("Kolom `{}` tidak ada; status tidak ditulis."
+                                  .format(NAMA_KOLOM_STATUS))
+            for nomor, nilai in perubahan.items():
+                ws.cell(row=nomor, column=kolom, value=nilai)
+            simpan_atomik(wb, self.path)
+        finally:
+            wb.close()
+        return len(perubahan)
+
+
+def bukti_status_dari_db(scholar_ids, url=None) -> dict:
+    """Map scholar_id -> asal bukti ("mode_tercatat" /
+    "disimpulkan_dari_baris") untuk scholar_id yang punya minimal satu
+    run bukti di raw.scholar_scrape_result (lihat aturan di atas).
+    scholar_id tanpa bukti tidak muncul. Hanya SELECT. Melempar
+    exception bila database tidak bisa dibaca."""
+    if not scholar_ids:
+        return {}
+    import sqlalchemy as sa
+    from src.loading.postgres import connect
+    sql = sa.text(
+        "SELECT scholar_id, "
+        "  bool_or(status = 'SUCCESS' "
+        "          AND (raw_envelope->>'records_failed')::int = 0 "
+        "          AND jsonb_typeof(raw_envelope->'data') = 'object' "
+        "          AND jsonb_typeof(raw_envelope->'data'->'ambil_detail') = 'boolean' "
+        "          AND (raw_envelope->'data'->>'ambil_detail')::boolean "
+        "          AND coalesce(raw_envelope->'data'->>'mode_ambil', '') "
+        "              NOT IN ('incremental', 'tanpa_detail')) AS bukti_mode, "
+        "  bool_or(status = 'SUCCESS' "
+        "          AND (raw_envelope->>'records_failed')::int = 0 "
+        "          AND jsonb_typeof(raw_envelope->'data') = 'object' "
+        "          AND raw_envelope->'data'->'ambil_detail' IS NULL "
+        "          AND raw_envelope->'data'->'mode_ambil' IS NULL "
+        "          AND jsonb_typeof(raw_envelope->'data'->'rows') = 'array' "
+        "          AND jsonb_array_length(raw_envelope->'data'->'rows') > 0 "
+        "          AND NOT EXISTS ("
+        "              SELECT 1 FROM jsonb_array_elements(raw_envelope->'data'->'rows') r "
+        "              WHERE coalesce(btrim(r->>'detail_title'), '') = '')) AS bukti_baris "
+        "FROM raw.scholar_scrape_result "
+        "WHERE scholar_id IN :ids "
+        "GROUP BY scholar_id"
+    ).bindparams(sa.bindparam("ids", expanding=True))
+    conn = connect(url=url)
+    try:
+        hasil = {}
+        for sid, bukti_mode, bukti_baris in conn.execute(sql, {"ids": list(scholar_ids)}):
+            if bukti_mode:
+                hasil[sid] = BUKTI_MODE
+            elif bukti_baris:
+                hasil[sid] = BUKTI_BARIS
+        return hasil
+    finally:
+        conn.close()
+
+
+def rencana_sinkron(info, bukti):
+    """Hitung perubahan sel status dari `periksa_roster` + `bukti`
+    (map scholar_id -> asal bukti). Tidak menulis apa pun.
+
+    Kembalikan dict: `perubahan` {nomor baris: nilai baru},
+    `belum_ke_sudah`, `sudah_ke_belum` (Sudah tanpa bukti),
+    `lain_ke_belum`, `lain_ke_sudah` (sel kosong/nilai lain),
+    `sudah_mode`, `sudah_baris` (jumlah dosen berstatus Sudah setelah
+    sinkronisasi menurut asal bukti), `tetap`, `tanpa_id`, `ganda`.
+    """
+    h = {"perubahan": {}, "belum_ke_sudah": 0, "sudah_ke_belum": 0,
+         "lain_ke_belum": 0, "lain_ke_sudah": 0, "sudah_mode": 0,
+         "sudah_baris": 0, "tetap": 0, "tanpa_id": info["tanpa_id"],
+         "ganda": len(info["ganda"])}
+    for nomor, sid, lama in info["baris"]:
+        asal = bukti.get(sid)
+        baru = STATUS_SUDAH if asal else STATUS_BELUM
+        if asal == BUKTI_MODE:
+            h["sudah_mode"] += 1
+        elif asal == BUKTI_BARIS:
+            h["sudah_baris"] += 1
+        lama_norm = _teks_nilai(lama).lower()
+        if lama_norm == baru.lower():
+            # Sama arti (beda kapitalisasi/spasi pun): sel tidak ditulis.
+            h["tetap"] += 1
+            continue
+        h["perubahan"][nomor] = baru
+        if lama_norm == "belum" and baru == STATUS_SUDAH:
+            h["belum_ke_sudah"] += 1
+        elif lama_norm == "sudah" and baru == STATUS_BELUM:
+            h["sudah_ke_belum"] += 1
+        elif baru == STATUS_SUDAH:
+            h["lain_ke_sudah"] += 1
+        else:
+            h["lain_ke_belum"] += 1
+    return h
+
+
+def cetak_rencana_sinkron(h, judul="Sinkronisasi Status Scraping"):
+    """Cetak hanya jumlah (tanpa nama, NIP, atau scholar_id)."""
+    print("  {}:".format(judul))
+    print("    Belum -> Sudah                 : {}".format(h["belum_ke_sudah"]))
+    print("    Sudah -> Belum (tanpa bukti)   : {}".format(h["sudah_ke_belum"]))
+    print("    kosong/lain -> Belum / Sudah   : {} / {}".format(
+        h["lain_ke_belum"], h["lain_ke_sudah"]))
+    print("    tidak berubah                  : {}".format(h["tetap"]))
+    print("    Sudah karena mode tercatat     : {}".format(h["sudah_mode"]))
+    print("    Sudah disimpulkan dari baris   : {}".format(h["sudah_baris"]))
+    print("    baris tanpa scholar_id         : {}".format(h["tanpa_id"]))
+    print("    baris dengan scholar_id ganda  : {}".format(h["ganda"]))
+
+
+def _pid_hidup(pid):
+    """True bila proses `pid` masih berjalan. Di Windows memakai
+    OpenProcess/GetExitCodeProcess (os.kill di Windows MEMATIKAN proses,
+    jadi tidak dipakai)."""
+    import os
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            # 5 = akses ditolak: proses ada tetapi milik pengguna lain.
+            return ctypes.get_last_error() == 5
+        try:
+            kode = wintypes.DWORD()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(kode)):
+                return True
+            return kode.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+class KunciBatch:
+    """Kunci antarproses: berkas `.run_batch.lock` di folder roster,
+    dibuat eksklusif (O_EXCL) dan berisi PID + waktu mulai. Kunci basi
+    (PID tidak berjalan lagi) diganti dengan peringatan; kunci yang
+    isinya tidak terbaca dianggap aktif (hapus manual setelah
+    diperiksa). Dilepas di __exit__ hanya bila milik proses ini."""
+
+    def __init__(self, folder):
+        self.path = Path(folder) / NAMA_KUNCI_BATCH
+        self.dimiliki = False
+
+    def _buat(self):
+        import json
+        import os
+        fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(),
+                       "mulai_utc": _utc_sekarang()}, f)
+        self.dimiliki = True
+
+    def __enter__(self):
+        import json
+        try:
+            self._buat()
+            return self
+        except FileExistsError:
+            pass
+        try:
+            pid = int(json.loads(self.path.read_text(encoding="utf-8"))["pid"])
+        except Exception:
+            raise RosterError(
+                "Berkas kunci {} ada tetapi isinya tidak terbaca. Pastikan tidak "
+                "ada batch lain berjalan, lalu hapus berkas itu.".format(self.path))
+        if _pid_hidup(pid):
+            raise RosterError(
+                "Batch lain sedang berjalan (kunci {}, PID {}). Tunggu sampai "
+                "selesai.".format(self.path, pid))
+        print("  (peringatan) Kunci basi dari PID {} (tidak berjalan) diganti."
+              .format(pid))
+        self.path.unlink()
+        try:
+            self._buat()
+        except FileExistsError:
+            raise RosterError("Batch lain baru saja mengambil kunci {}."
+                              .format(self.path))
+        return self
+
+    def __exit__(self, *exc):
+        import json
+        import os
+        if self.dimiliki:
+            try:
+                if json.loads(self.path.read_text(encoding="utf-8")).get("pid") == os.getpid():
+                    self.path.unlink()
+            except (OSError, ValueError):
+                pass
+            self.dimiliki = False
         return False
 
+
+def perbarui_status_dosen(penulis, uid, url=None):
+    """Setelah satu dosen diproses: set sel status menurut bukti di
+    database target. Kembalikan (asal_bukti atau "", pesan). Gagal
+    membaca database -> status tidak diubah. Galat tulis diteruskan."""
     try:
-        ws = _pilih_sheet(wb)
-        header = _header_map(ws)
-        idx_scholar = header.get("scholar_id")
-        if idx_scholar is None:
-            print("  (peringatan) Kolom scholar_id tidak ada di {}; "
-                  "status/pemeriksaan tidak diubah.".format(path))
-            return False
-
-        kolom_bebas = 1 + max(header.values())
-        kolom_status = header.get("status scraping")
-        if kolom_status is None and "status" in header:
-            kolom_status = header["status"]
-            ws.cell(row=1, column=kolom_status, value="Status Scraping")
-        elif kolom_status is not None and "status" in header:
-            ws.cell(row=1, column=header["status"],
-                    value="Status Scraping (legacy)")
-        if kolom_status is None and status is not None:
-            kolom_status = kolom_bebas
-            ws.cell(row=1, column=kolom_status, value="Status Scraping")
-            kolom_bebas += 1
-        if kolom_status is None:
-            # Kolom status tidak ada dan tidak diminta: tidak akan
-            # ditulis; 0 hanyalah pengisi tipe (tidak pernah dipakai).
-            kolom_status = 0
-        kolom_pemeriksaan = header.get("pemeriksaan")
-        if kolom_pemeriksaan is None and pemeriksaan is not None:
-            kolom_pemeriksaan = kolom_bebas
-            ws.cell(row=1, column=kolom_pemeriksaan, value="pemeriksaan")
-        if kolom_pemeriksaan is None:
-            kolom_pemeriksaan = 0
-
-        target = str(scholar_id).strip()
-        if status is not None:
-            nilai_status = str(status).strip().lower()
-            status = {"sudah": "Sudah", "belum": "Belum"}.get(
-                nilai_status, status)
-        ketemu = False
-        for r_idx in range(2, ws.max_row + 1):
-            sid = _teks_nilai(ws.cell(row=r_idx, column=idx_scholar).value)
-            if sid != target:
-                continue
-            ketemu = True
-            if status is not None:
-                ws.cell(row=r_idx, column=kolom_status, value=status)
-            if pemeriksaan is not None:
-                ws.cell(row=r_idx, column=kolom_pemeriksaan,
-                        value=pemeriksaan)
-            break
-
-        if not ketemu:
-            print("  (peringatan) scholar_id {} tidak ditemukan di {}; "
-                  "status/pemeriksaan tidak diubah.".format(
-                      scholar_id, path))
-            return False
-
-        try:
-            wb.save(str(path))
-        except OSError as exc:
-            print("  (peringatan) Tidak bisa menyimpan {} (mis. file "
-                  "terbuka di Excel): {}".format(path, exc))
-            return False
-        return True
-    finally:
-        wb.close()
+        bukti = bukti_status_dari_db([uid], url=url)
+    except Exception as exc:
+        return "", "bukti tidak terbaca ({}); status tidak diubah".format(
+            type(exc).__name__)
+    info = periksa_roster(penulis.path)
+    sub = dict(info, baris=[b for b in info["baris"] if b[1] == uid])
+    h = rencana_sinkron(sub, bukti)
+    penulis.tulis(h["perubahan"])
+    asal = bukti.get(uid, "")
+    return asal, "status {}".format(STATUS_SUDAH if asal else STATUS_BELUM)
 
 
 # ============================================================
@@ -607,14 +882,38 @@ def baca_progress(path: str) -> dict:
     return hasil
 
 
+class ProgressFormatLama(Exception):
+    """Berkas progres sudah ada dengan header selain KOLOM_PROGRESS."""
+
+
+def periksa_header_progress(path):
+    """Gagal (ProgressFormatLama) bila berkas progres sudah ada dan
+    header-nya bukan KOLOM_PROGRESS. Berkas tidak ada/kosong -> OK."""
+    p = Path(path)
+    if not p.exists() or p.stat().st_size == 0:
+        return
+    with p.open("r", encoding="utf-8", newline="") as f:
+        header = _pecah_baris(f.readline(), ",")
+    if [h.strip() for h in header] != KOLOM_PROGRESS:
+        raise ProgressFormatLama(
+            "Berkas progres {} berformat lama/lain (header bukan {}). Pindahkan "
+            "atau beri --progress lain; berkas itu tidak diubah.".format(
+                p, ",".join(KOLOM_PROGRESS)))
+
+
+def _utc_sekarang():
+    from datetime import timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def tulis_progress(path: str, record: dict) -> None:
     """Append 1 baris ke CSV progress lalu FLUSH.
 
     Flush-nya wajib: batch bisa mati lewat Ctrl+C kapan saja, dan
     baris yang tertahan di buffer akan hilang - membuat --lanjut
     kehilangan pekerjaan yang sudah jalan. Header ditulis hanya
-    kalau file belum ada/ masih kosong. `waktu` diisi otomatis
-    ISO-8601 bila record tidak membawanya.
+    kalau file belum ada/ masih kosong. `last_check_utc` diisi
+    otomatis (UTC, ISO-8601) bila record tidak membawanya.
     """
     p = Path(path)
     if p.parent != Path(""):
@@ -634,8 +933,8 @@ def tulis_progress(path: str, record: dict) -> None:
             if nilai is None:
                 nilai = ""
             baris[kolom] = nilai
-        if not str(baris["waktu"]).strip():
-            baris["waktu"] = datetime.now().isoformat(timespec="seconds")
+        if not str(baris["last_check_utc"]).strip():
+            baris["last_check_utc"] = _utc_sekarang()
         penulis.writerow(baris)
         f.flush()
 
@@ -690,6 +989,16 @@ def _statistik_dari_db(scholar_ids, url=None) -> dict:
 # CLI
 # ============================================================
 
+def _bilangan_positif(teks):
+    try:
+        nilai = int(teks)
+    except ValueError:
+        raise argparse.ArgumentTypeError("harus bilangan bulat >= 1")
+    if nilai < 1:
+        raise argparse.ArgumentTypeError("harus bilangan bulat >= 1")
+    return nilai
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
         description="Scrape daftar dosen dari Excel, satu per satu, "
@@ -702,19 +1011,27 @@ def parse_args(argv=None):
             "      batch JUGA BERHENTI PENUH bila ada dosen kena rate\n"
             "      limit HTTP 429 (exit code anak 3): dosen berikutnya\n"
             "      tidak dipanggil dan jeda antar dosen dilewati\n"
-            "  2   gagal membaca daftar (file / kolom scholar_id), atau\n"
-            "      --tanpa-detail dipakai padahal ada kandidat berstatus\n"
-            "      'sudah' (ditolak sebelum scraping apa pun)\n"
+            "  2   gagal membaca daftar (file / kolom scholar_id),\n"
+            "      scholar_id ganda (nomor baris dicetak), berkas progres\n"
+            "      berformat lama, atau --tanpa-detail dipakai padahal\n"
+            "      ada kandidat berstatus 'sudah' (semua ditolak sebelum\n"
+            "      scraping apa pun)\n"
             "  4   cooldown aktif: HTTP 429 / blokir tercatat kurang dari\n"
             "      --cooldown-jam jam lalu (pesan menyebut sisa waktunya)\n"
             "  5   database tidak siap (pemeriksaan awal gagal)\n"
             "      Kode 4/5 diperiksa di awal batch dan sebelum tiap\n"
             "      dosen; batch berhenti penuh tanpa menulis progress\n"
             "      maupun kolom status roster untuk dosen itu\n"
+            "  6   roster tidak bisa ditulis (berkas kunci Excel ~$,\n"
+            "      izin tulis) atau batch lain sedang berjalan (kunci\n"
+            "      .run_batch.lock); dicek sebelum scraping apa pun\n"
             "  130 dihentikan pengguna (Ctrl+C)\n"
+            "Batch juga BERHENTI PENUH bila satu dosen berstatus BLOCKED;\n"
+            "sisa antrean dilaporkan (jumlah) dan tidak dicatat.\n"
             "\n"
             "Contoh:\n"
-            "  python src/pipeline/run_batch.py --file \"data/dosen/Data dosen.xlsx\"\n"
+            "  python src/pipeline/run_batch.py --lanjut   (roster default data/dosen/Data dosen.xlsx)\n"
+            "  python src/pipeline/run_batch.py --sinkron-status --dry-run\n"
             "  python src/pipeline/run_batch.py --file ... --lanjut --jeda 10\n"
             "  python src/pipeline/run_batch.py --file ... --mulai 50 --ulang\n"
             "  python src/pipeline/run_batch.py --file ... --load-core\n"
@@ -739,9 +1056,21 @@ def parse_args(argv=None):
             "--ulang mengulang seluruh daftar; --id hanya satu profil.\n"
         ),
     )
-    p.add_argument("--file", required=True,
-                   help="Path file Excel daftar dosen (kolom `scholar_id` "
-                        "wajib ada; baris kosong = DILEWATI).")
+    p.add_argument("--file", default=DEFAULT_ROSTER,
+                   help="Path roster Excel (default: %(default)s; kolom "
+                        "`scholar_id` wajib ada; baris tanpa scholar_id "
+                        "dilewati). Tidak ada fallback ke lokasi lain.")
+    p.add_argument("--sinkron-status", action="store_true",
+                   help="Hanya sinkronkan kolom `Status Scraping` dengan bukti "
+                        "di database target; tanpa scraping dan tanpa browser")
+    p.add_argument("--dry-run", action="store_true",
+                   help="Bersama --sinkron-status: hanya cetak jumlah "
+                        "perubahan, tidak menulis apa pun")
+    p.add_argument("--tanpa-sinkron", action="store_true",
+                   help="Batch tanpa sinkronisasi status di awal")
+    p.add_argument("--maks-dosen", type=_bilangan_positif, default=None,
+                   help="Proses paling banyak N dosen (setelah --mulai/"
+                        "--lanjut); default tanpa batas")
     p.add_argument("--jeda", type=float, default=180.0,
                    help="Jeda antar dosen dalam detik (default 180.0)")
     p.add_argument("--lanjut", action="store_true",
@@ -866,20 +1195,14 @@ def _proses_incremental(args, uid, baris_referensi):
          TAHAP 2 run_pipeline (raw-only default; koneksi core
          hanya dibuka bila --load-core).
 
-    Kolom roster yang diperbarui jalur ini:
-      - `pemeriksaan`: berhasil (SUCCESS) / parsial (PARTIAL_SUCCESS)
-        / gagal (run fatal, 429, gagal membaca judul tersimpan, atau
-        gagal load);
-      - `Status Scraping`: tetap "Sudah" HANYA bila run SUCCESS;
-        selain itu (parsial, fatal, 429, gagal judul, gagal load)
-        menjadi "Belum", sehingga run berikutnya memakai jalur penuh.
-    Bila pemeriksaan awal gagal (exit 4/5), tidak ada kolom yang
-    diubah (lihat paragraf terakhir).
+    Jalur ini TIDAK menulis roster. `pemeriksaan` (berhasil / parsial /
+    gagal / gagal_baca_judul / gagal_load) dicatat loop main() di
+    berkas progres; sel `Status Scraping` diperbarui loop main() lewat
+    perbarui_status_dosen (aturan bukti, bukan hasil run ini saja).
 
-    Kembalikan (status, exit_code_simpan, pesan_rate_limit) yang
-    kompatibel dengan ekor penulisan record loop main();
-    `pesan_rate_limit` berisi envelope error_message bila status
-    RATE_LIMITED (HTTP 429), else "". Exit code 3 = sinyal rate
+    Kembalikan dict {status, exit_code, pesan_rate_limit, status_run,
+    pemeriksaan}; `pesan_rate_limit` berisi envelope error_message bila
+    status RATE_LIMITED (HTTP 429), else "". Exit code 3 = sinyal rate
     limit: loop main() menghentikan SELURUH batch setelah record
     dosen ini ditulis. KeyboardInterrupt DILEPAS ke pemanggil
     (berhenti rapi seperti jalur awal). Kegagalan membaca judul
@@ -890,14 +1213,15 @@ def _proses_incremental(args, uid, baris_referensi):
     Jalur ini memanggil scrape_scholar LANGSUNG (bukan lewat
     run_pipeline.main), jadi pemeriksaan awal (database + cooldown)
     dijalankan di sini juga, sebelum apa pun. Bila gagal, nilai balik
-    (None, 4 atau 5, "") dan TIDAK ada yang ditulis: progress maupun
-    roster dibiarkan; loop main() menghentikan seluruh batch.
+    berstatus None dengan exit_code 4 atau 5 dan TIDAK ada yang ditulis:
+    progress maupun roster dibiarkan; loop main() menghentikan batch.
     """
     # ---------- 0: pemeriksaan awal (database + cooldown) ----------
     kode_periksa = run_pipeline.periksa_sebelum_scrape(
         cooldown_jam=args.cooldown_jam, paksa=args.paksa, url=args.url)
     if kode_periksa is not None:
-        return (None, kode_periksa, "")
+        return {"status": None, "exit_code": kode_periksa,
+                "pesan_rate_limit": "", "status_run": "", "pemeriksaan": ""}
 
     # ---------- 1 & 2: impor lazy + judul tersimpan ----------
     try:
@@ -913,9 +1237,9 @@ def _proses_incremental(args, uid, baris_referensi):
         print("  Jalur incremental dibatalkan (tanpa himpunan judul "
               "lama, scraping penuh berisiko mengambil ulang detail "
               "publikasi lama).")
-        ubah_status_excel(args.file, uid, pemeriksaan="gagal")
-        ubah_status_excel(args.file, uid, status="Belum")
-        return (STATUS_GAGAL_SCRAPE, 2, "")
+        return {"status": STATUS_GAGAL_SCRAPE, "exit_code": 2,
+                "pesan_rate_limit": "", "status_run": "",
+                "pemeriksaan": "gagal_baca_judul"}
 
     # ---------- 3: scrape incremental ----------
     max_batches = args.batch if args.batch is not None else MAX_BATCHES
@@ -947,9 +1271,9 @@ def _proses_incremental(args, uid, baris_referensi):
         # run_pipeline, keduanya berarti GAGAL_LOAD (exit 1).
         print("  GAGAL load (incremental): {}: {}".format(
             type(exc).__name__, _sensor(exc, args.url)))
-        ubah_status_excel(args.file, uid, pemeriksaan="gagal")
-        ubah_status_excel(args.file, uid, status="Belum")
-        return (STATUS_GAGAL_LOAD, 1, "")
+        return {"status": STATUS_GAGAL_LOAD, "exit_code": 1,
+                "pesan_rate_limit": "", "status_run": "",
+                "pemeriksaan": "gagal_load"}
     finally:
         if conn_core is not None:
             conn_core.close()
@@ -989,12 +1313,11 @@ def _proses_incremental(args, uid, baris_referensi):
         status = STATUS_GAGAL_SCRAPE
         exit_code_simpan = 2
 
-    ubah_status_excel(args.file, uid,
-                      status="Sudah" if status_run == "SUCCESS" else "Belum",
-                      pemeriksaan=pemeriksaan)
     print("  Incremental: {} publikasi baru; pemeriksaan {}.".format(
         len(rows), pemeriksaan))
-    return (status, exit_code_simpan, pesan_rate_limit)
+    return {"status": status, "exit_code": exit_code_simpan,
+            "pesan_rate_limit": pesan_rate_limit, "status_run": status_run or "",
+            "pemeriksaan": pemeriksaan}
 
 
 def _catat_keluaran_terakhir(nama, uid, hasil, exit_code):
@@ -1041,6 +1364,69 @@ def _cetak_berhenti_rate_limit(uid, pesan_error, ringkasan, url=None):
           "untuk melanjutkan sisanya.")
 
 
+def _tolak_ganda(info):
+    sys.stdout.flush()
+    print("DITOLAK: scholar_id ganda di roster pada baris Excel {} (nilai "
+          "tidak dicetak). Perbaiki roster lalu ulangi; tidak ada yang "
+          "di-scrape atau ditulis.".format(", ".join(str(n) for n in info["ganda"])),
+          file=sys.stderr)
+
+
+def _jalankan_sinkron(args):
+    """--sinkron-status: sinkronkan kolom `Status Scraping` dengan bukti
+    di database target, tanpa scraping dan tanpa browser. Dengan
+    --dry-run hanya mencetak jumlah dan tidak menulis apa pun (tanpa
+    kunci, tanpa backup)."""
+    try:
+        info = periksa_roster(args.file)
+    except RosterError as exc:
+        sys.stdout.flush()
+        print("GAGAL: {}".format(exc), file=sys.stderr)
+        return 2
+    if not info["ada_kolom_status"]:
+        sys.stdout.flush()
+        print("GAGAL: kolom `{}` tidak ada di roster; tidak ada yang disinkronkan "
+              "(kolom baru tidak dibuat).".format(NAMA_KOLOM_STATUS), file=sys.stderr)
+        return 2
+    try:
+        bukti = bukti_status_dari_db(sorted({b[1] for b in info["baris"]}),
+                                     url=args.url)
+    except Exception as exc:
+        sys.stdout.flush()
+        print("GAGAL membaca bukti dari database target: {}: {}".format(
+            type(exc).__name__, _sensor(exc, args.url)), file=sys.stderr)
+        return run_pipeline.EXIT_DB_TIDAK_SIAP
+    h = rencana_sinkron(info, bukti)
+    if args.dry_run:
+        cetak_rencana_sinkron(h, "DRY-RUN sinkronisasi (tidak ada yang ditulis)")
+        return 0
+    if info["ganda"]:
+        _tolak_ganda(info)
+        return 2
+    try:
+        periksa_roster_bisa_ditulis(args.file)
+        with KunciBatch(Path(args.file).parent):
+            penulis = PenulisRoster(args.file)
+            n = penulis.tulis(h["perubahan"])
+    except RosterError as exc:
+        sys.stdout.flush()
+        print("GAGAL: {}".format(exc), file=sys.stderr)
+        return EXIT_ROSTER
+    except OSError as exc:
+        sys.stdout.flush()
+        print("GAGAL menyimpan roster ({}); berkas asli tidak berubah.".format(
+            type(exc).__name__), file=sys.stderr)
+        return EXIT_ROSTER
+    cetak_rencana_sinkron(h)
+    if h["sudah_ke_belum"]:
+        print("  PERINGATAN: {} dosen berstatus Sudah tanpa bukti di database "
+              "target diturunkan menjadi Belum.".format(h["sudah_ke_belum"]))
+    print("  Sel ditulis: {}{}".format(
+        n, "; backup: {}".format(penulis.backup) if penulis.backup else
+        " (tidak ada perubahan, tidak ada backup)"))
+    return 0
+
+
 def main(argv=None):
     args = parse_args(argv)
     if args.mulai < 1:
@@ -1048,21 +1434,63 @@ def main(argv=None):
     if args.jeda < 0:
         args.jeda = 0.0
 
-    _garis("BATCH SCRAPE -> POSTGRESQL")
+    _garis("SINKRONISASI STATUS ROSTER" if args.sinkron_status
+           else "BATCH SCRAPE -> POSTGRESQL")
     print("  File Excel : {}".format(args.file))
-    print("  Progress   : {}".format(args.progress))
-    print("  Jeda       : {} detik".format(args.jeda))
-    print("  Mulai      : baris data ke-{}".format(args.mulai))
+    if not args.sinkron_status:
+        print("  Progress   : {}".format(args.progress))
+        print("  Jeda       : {} detik".format(args.jeda))
+        print("  Mulai      : baris data ke-{}".format(args.mulai))
     # Target tunggal SEMUA operasi database batch dan tiap dosen
     # (--url diteruskan ke anak). Tanpa user, password, atau URL utuh.
     print("  " + run_pipeline.teks_target_db(url=args.url))
+    if args.dry_run and not args.sinkron_status:
+        sys.stdout.flush()
+        print("GAGAL: --dry-run hanya berlaku bersama --sinkron-status.",
+              file=sys.stderr)
+        return 2
+    if args.sinkron_status:
+        return _jalankan_sinkron(args)
     print("  Mode       : {}".format(
         "lanjut (lewati yang sudah terminal)" if args.lanjut and not args.ulang
         else "ulang (paksa semua)" if args.ulang
         else "dari awal"))
 
+    # ---------- 0. ROSTER DAN KUNCI (sebelum Google) ----------
+    # Berkas ada, scholar_id tidak ganda, roster bisa ditulis (tidak
+    # sedang dibuka Excel), berkas progres berformat sekarang, dan
+    # tidak ada batch lain. Semua dicek SEBELUM permintaan apa pun.
+    try:
+        info = periksa_roster(args.file)
+    except RosterError as exc:
+        sys.stdout.flush()
+        print("GAGAL membaca daftar: {}".format(exc), file=sys.stderr)
+        return 2
+    if info["ganda"]:
+        _tolak_ganda(info)
+        return 2
+    try:
+        periksa_header_progress(args.progress)
+    except ProgressFormatLama as exc:
+        sys.stdout.flush()
+        print("GAGAL: {}".format(exc), file=sys.stderr)
+        return 2
+    try:
+        periksa_roster_bisa_ditulis(args.file)
+        kunci = KunciBatch(Path(args.file).parent).__enter__()
+    except RosterError as exc:
+        sys.stdout.flush()
+        print("GAGAL: {}".format(exc), file=sys.stderr)
+        return EXIT_ROSTER
+    try:
+        return _main_terkunci(args, info)
+    finally:
+        kunci.__exit__(None, None, None)
+
+
+def _main_terkunci(args, info):
     # ---------- 0a. PEMERIKSAAN AWAL (database + cooldown) ----------
-    # Sekali di awal, SEBELUM Excel atau progress disentuh: database
+    # Sekali di awal, SEBELUM roster atau progress ditulis: database
     # tidak siap (5) atau cooldown aktif (4) -> batch tidak dimulai.
     # Pemeriksaan yang sama diulang per dosen (di run_pipeline.main
     # dan _proses_incremental), sehingga 429/blokir yang tercatat di
@@ -1074,11 +1502,37 @@ def main(argv=None):
               "progress tidak diubah.".format(kode_periksa))
         return kode_periksa
 
-    # ---------- 0. INISIALISASI KOLOM STATUS ROSTER ----------
-    # Kolom `status`/`pemeriksaan` dibuat (bila belum ada) SEBELUM
-    # baca_daftar, supaya nilai yang terbaca sudah final. Gagal di
-    # sini tidak fatal: peringatan dicetak, batch tetap jalan.
-    pastikan_kolom_status(args.file, url=args.url)
+    # ---------- 0b. SINKRONISASI STATUS ROSTER ----------
+    penulis = PenulisRoster(args.file)
+    if not info["ada_kolom_status"]:
+        print("  (peringatan) Kolom `{}` tidak ada di roster: status tidak "
+              "dibaca maupun ditulis (kolom baru tidak dibuat); semua dosen "
+              "memakai jalur penuh.".format(NAMA_KOLOM_STATUS))
+    elif args.tanpa_sinkron:
+        print("  Sinkronisasi status dilewati (--tanpa-sinkron).")
+    else:
+        try:
+            bukti = bukti_status_dari_db(
+                sorted({b[1] for b in info["baris"]}), url=args.url)
+        except Exception as exc:
+            print("  (peringatan) Bukti status tidak terbaca; status roster "
+                  "tidak diubah: {}: {}".format(
+                      type(exc).__name__, _sensor(exc, args.url)))
+        else:
+            h = rencana_sinkron(info, bukti)
+            try:
+                penulis.tulis(h["perubahan"])
+            except (RosterError, OSError) as exc:
+                sys.stdout.flush()
+                print("GAGAL menulis roster saat sinkronisasi ({}: {}); berkas "
+                      "asli tidak berubah. Tidak ada scraping.".format(
+                          type(exc).__name__, exc), file=sys.stderr)
+                return EXIT_ROSTER
+            cetak_rencana_sinkron(h)
+            if h["sudah_ke_belum"]:
+                print("  PERINGATAN: {} dosen berstatus Sudah tanpa bukti di "
+                      "database target diturunkan menjadi Belum (backup: {})."
+                      .format(h["sudah_ke_belum"], penulis.backup))
 
     # ---------- 1. BACA DAFTAR ----------
     try:
@@ -1102,37 +1556,16 @@ def main(argv=None):
     total = len(daftar)
     tanpa_profil = [r for r in daftar if not r["scholar_id"]]
     print("  Baris data : {}".format(total))
-    print("  Tanpa profil Scholar: {}".format(len(tanpa_profil)))
+    # Baris tanpa scholar_id: dilewati, dihitung, tanpa status dan tanpa
+    # record progres (progres tidak menyimpan nama).
+    print("  Tanpa profil Scholar (dilewati): {}".format(len(tanpa_profil)))
 
-    # ---------- 2. DILEWATI (tanpa profil) ----------
-    # Sengaja dilakukan SEBELUM filter --mulai: semua dosen tanpa
-    # profil tetap terdokumentasi di progress, apa pun --mulai.
-    for r in tanpa_profil:
-        sudah = any(
-            rec.get("status") == STATUS_DILEWATI and
-            rec.get("nama") == r["nama"]
-            for rec in progress.values()
-        )
-        if sudah:
-            continue
-        record = {
-            "scholar_id": "",
-            "nama": r["nama"],
-            "status": STATUS_DILEWATI,
-            "exit_code": "",
-            "waktu": "",
-        }
-        tulis_progress(args.progress, record)
-        progress[""] = record
-        print("  DILEWATI  : {} (tidak punya profil Scholar)".format(
-            r["nama"]))
-
-    # ---------- 3 & 4. FILTER --mulai / --lanjut ----------
+    # ---------- 2. FILTER --mulai / --lanjut / --maks-dosen ----------
     kandidat = []
     dilewati_lanjut = 0
     for nomor, r in enumerate(daftar, start=1):  # nomor baris DATA, 1-based
         if not r["scholar_id"]:
-            continue  # sudah dicatat DILEWATI di atas
+            continue
         if nomor < args.mulai:
             continue
         if args.lanjut and not args.ulang:
@@ -1143,6 +1576,10 @@ def main(argv=None):
                     r["nama"], r["scholar_id"], rec.get("status")))
                 continue
         kandidat.append(r)
+    dibatasi = 0
+    if args.maks_dosen is not None and len(kandidat) > args.maks_dosen:
+        dibatasi = len(kandidat) - args.maks_dosen
+        kandidat = kandidat[:args.maks_dosen]
 
     # --tanpa-detail hanya sah untuk scrape penuh (dosen "belum").
     # Di jalur incremental (dosen "sudah"), publikasi baru akan
@@ -1169,16 +1606,20 @@ def main(argv=None):
     print("  Akan diproses: {}".format(len(kandidat)))
     if dilewati_lanjut:
         print("  Dilewati (--lanjut): {}".format(dilewati_lanjut))
+    if dibatasi:
+        print("  Tidak diproses karena --maks-dosen {}: {}".format(
+            args.maks_dosen, dibatasi))
 
-    # ---------- 5. LOOP PER DOSEN ----------
+    # ---------- 3. LOOP PER DOSEN ----------
     ringkasan = []  # (record, nama, scholar_id)
-    dipanggil = []  # scholar_id yang benar-benar masuk run_pipeline
+    dipanggil = []  # scholar_id yang benar-benar masuk scraper
     terputus = False
-    # HTTP 429 (exit code 3): SELURUH batch berhenti setelah record
-    # dosen yang kena 429 ditulis - dosen berikutnya tidak dipanggil
-    # dan jeda antar dosen dilewati (meneruskan 429 hanya akan
-    # menghasilkan 429 lagi).
+    # HTTP 429 (exit code 3) atau status BLOCKED: SELURUH batch berhenti
+    # setelah record dosen itu ditulis - dosen berikutnya tidak
+    # dipanggil dan jeda antar dosen dilewati.
     berhenti_rate_limit = False
+    berhenti_blokir = False
+    berhenti_roster = False
     uid_rate_limit = None
     pesan_rate_limit = ""
     # Exit 4 (cooldown) / 5 (database tidak siap) dari pemeriksaan
@@ -1193,16 +1634,22 @@ def main(argv=None):
             uid = r["scholar_id"]
             print("\n[{}/{}] {} ({})".format(idx + 1, n, r["nama"], uid))
             dipanggil.append(uid)
+            status_run = ""
+            pemeriksaan = ""
 
-            # Mode per dosen ditentukan kolom `status` roster, BUKAN
-            # --ulang: --ulang hanya mengalahkan --lanjut (skip CSV
+            # Mode per dosen ditentukan kolom `Status Scraping` roster,
+            # BUKAN --ulang: --ulang hanya mengalahkan --lanjut (skip CSV
             # progress), tidak memaksa dosen "sudah" di-scrape penuh.
             status_roster = (r.get("status") or "").strip().lower()
-            if status_roster == "sudah":
+            jalur = "incremental" if status_roster == "sudah" else "penuh"
+            if jalur == "incremental":
                 # ---------- jalur INCREMENTAL ----------
                 try:
-                    status, exit_code_simpan, pesan_rl = \
-                        _proses_incremental(args, uid, daftar)
+                    hasil = _proses_incremental(args, uid, daftar)
+                    status = hasil["status"]
+                    exit_code_simpan = hasil["exit_code"]
+                    status_run = hasil["status_run"]
+                    pemeriksaan = hasil["pemeriksaan"]
                     if exit_code_simpan in KODE_PRAPEMERIKSAAN:
                         berhenti_prapemeriksaan = exit_code_simpan
                         dipanggil.pop()
@@ -1211,7 +1658,7 @@ def main(argv=None):
                         # RATE_LIMITED: batch berhenti penuh.
                         berhenti_rate_limit = True
                         uid_rate_limit = uid
-                        pesan_rate_limit = pesan_rl
+                        pesan_rate_limit = hasil["pesan_rate_limit"]
                 except KeyboardInterrupt:
                     # Interupsi di dalam scraper incremental: berhenti
                     # rapi, sama seperti jalur awal.
@@ -1257,16 +1704,9 @@ def main(argv=None):
                     # SystemExit harus ditangkap DI TINGKAT INI, sejajar
                     # Exception, karena ia BaseException - BUKAN Exception.
                     # argparse memanggil sys.exit() (melempar SystemExit)
-                    # saat gagal parse, jadi kalau hanya `except
-                    # Exception` yang ada, SystemExit lolos dari loop,
-                    # lolos dari try luar, dan mematikan SELURUH batch di
-                    # tengah jalan (persis yang terjadi saat satu
-                    # scholar_id membuat run_pipeline error parse).
-                    # Kontraknya dipertahankan: satu dosen bermasalah
-                    # tidak boleh mematikan dosen berikutnya.
+                    # saat gagal parse; satu dosen bermasalah tidak boleh
+                    # mematikan dosen berikutnya.
                     if exc.code == 130:
-                        # Sama seperti KeyboardInterrupt: ini permintaan
-                        # berhenti, bukan kegagalan satu dosen.
                         terputus = True
                         break
                     if exc.code in KODE_PRAPEMERIKSAAN:
@@ -1274,32 +1714,23 @@ def main(argv=None):
                         dipanggil.pop()
                         break
                     if isinstance(exc.code, int):
-                        # Kode keluaran angka -> perlakukan seperti
-                        # run_pipeline.main() yang mengembalikan kode itu,
-                        # ikut jalur _PETA_STATUS seperti biasa.
                         exit_code = exc.code
                         status = _status_dari_exit(exit_code, args.raw_only)
                         exit_code_simpan = exit_code
                         if exit_code == 3:
-                            # HTTP 429 lewat SystemExit(3): batch
-                            # berhenti penuh setelah record ditulis.
                             berhenti_rate_limit = True
                             uid_rate_limit = uid
                         print("  SystemExit(code={}) dari run_pipeline "
                               "ditangkap; batch tetap lanjut.".format(
                                   exit_code))
                     else:
-                        # sys.exit() tanpa kode angka (None) atau kode
-                        # aneh -> tidak ada exit code yang bisa dipetakan,
-                        # perlakukan seperti kegagalan tak terduga.
                         status = STATUS_GAGAL
                         exit_code_simpan = ""
                         print("  SystemExit tanpa kode angka ({!r}) dari "
                               "run_pipeline; dicatat GAGAL.".format(
                                   exc.code))
                 except Exception as exc:
-                    # Exception tak terduga TIDAK boleh mematikan batch:
-                    # satu dosen bermasalah, dosen berikutnya tetap jalan.
+                    # Exception tak terduga TIDAK boleh mematikan batch.
                     status = STATUS_GAGAL
                     exit_code_simpan = ""
                     print("  GAGAL tak terduga: {}: {}".format(
@@ -1319,38 +1750,46 @@ def main(argv=None):
                     exit_code_simpan = exit_code
                     if exit_code == 3:
                         # HTTP 429 (rate limit): batch berhenti penuh
-                        # setelah record dosen ini ditulis; jeda antar
-                        # dosen TIDAK dijalankan.
+                        # setelah record dosen ini ditulis.
                         berhenti_rate_limit = True
                         uid_rate_limit = uid
+                # Status run terakhir (SUCCESS, BLOCKED, ...) dari RAW:
+                # untuk progres dan untuk berhenti saat BLOCKED. Jalur
+                # awal hanya menerima exit code (2 tidak membedakan
+                # BLOCKED dari TIMEOUT/NO_DATA/PARSING_ERROR).
+                try:
+                    status_run = (_statistik_dari_db([uid], url=args.url)
+                                  .get(uid, {}).get("status_run") or "")
+                except Exception:
+                    status_run = ""
 
-                # Perbarui hanya baris dosen yang baru selesai diproses.
-                if exit_code_simpan != 0:
-                    ubah_status_excel(args.file, uid, status="Belum")
-                else:
-                    # Exit 0 mencakup SUCCESS dan PARTIAL_SUCCESS.
-                    # Hanya status RAW terbaru SUCCESS yang berarti Sudah.
-                    try:
-                        stat = _statistik_dari_db([uid], url=args.url)
-                        roster_status = (
-                            "Sudah" if stat.get(uid, {}).get(
-                                "status_run") == "SUCCESS" else "Belum")
-                        if ubah_status_excel(
-                                args.file, uid, status=roster_status):
-                            print("  Status Scraping: {} -> {}."
-                                  .format(uid, roster_status))
-                    except Exception as exc:
-                        print("  (peringatan) Tidak bisa memperbarui "
-                              "Status Scraping untuk {}: {}: {}".format(
-                                  uid, type(exc).__name__,
-                                  _sensor(exc, args.url)))
+            # Jalur awal: status run terakhir hanya milik dosen ini bila
+            # anak keluar 2 (fatal ber-envelope); jalur incremental membaca
+            # envelope run ini langsung.
+            if status_run == "BLOCKED" and (jalur == "incremental"
+                                            or exit_code_simpan == 2):
+                berhenti_blokir = True
+
+            # Sel `Status Scraping` menurut bukti di database target.
+            asal_bukti = ""
+            if info["ada_kolom_status"]:
+                try:
+                    asal_bukti, pesan = perbarui_status_dosen(
+                        penulis, uid, url=args.url)
+                    print("  Status Scraping: {}.".format(pesan))
+                except (RosterError, OSError) as exc:
+                    berhenti_roster = True
+                    print("  GAGAL menulis roster ({}); berkas asli tidak "
+                          "berubah. Batch berhenti.".format(type(exc).__name__))
 
             record = {
                 "scholar_id": uid,
-                "nama": r["nama"],
                 "status": status,
-                "exit_code": exit_code_simpan,
-                "waktu": "",
+                "last_check_utc": "",
+                "last_result": status_run,
+                "catatan": "exit={}; jalur={}; pemeriksaan={}; bukti={}".format(
+                    exit_code_simpan, jalur, pemeriksaan or "-",
+                    asal_bukti or "-"),
             }
             tulis_progress(args.progress, record)
             progress[uid] = record
@@ -1360,12 +1799,16 @@ def main(argv=None):
 
             if berhenti_rate_limit:
                 # HTTP 429: hentikan SELURUH batch. Record dosen yang
-                # kena 429 SUDAH ditulis di atas; jeda antar dosen
-                # sengaja DILEWATI (tidak ada dosen berikutnya yang
-                # layak menunggu jeda).
+                # kena 429 SUDAH ditulis di atas; jeda dilewati.
                 _cetak_berhenti_rate_limit(
                     uid_rate_limit, pesan_rate_limit, ringkasan,
                     url=args.url)
+                break
+            if berhenti_blokir:
+                print("\n  BERHENTI: status BLOCKED (halaman blokir/captcha) "
+                      "saat memproses {}. Tidak ada retry.".format(uid))
+                break
+            if berhenti_roster:
                 break
 
             # Jeda antar iterasi; baris terakhir tidak perlu.
@@ -1379,16 +1822,24 @@ def main(argv=None):
     STATUS_SUKSES = frozenset({STATUS_OK, STATUS_OK_RAW})
     sukses = [x for x in ringkasan if x[0]["status"] in STATUS_SUKSES]
     gagal = [x for x in ringkasan if x[0]["status"] not in STATUS_SUKSES]
+    sisa = n - len(ringkasan)
 
     print("  Total baris data      : {}".format(total))
     print("  Dilewati (tanpa profil): {}".format(len(tanpa_profil)))
     print("  Dilewati (--lanjut)    : {}".format(dilewati_lanjut))
+    if dibatasi:
+        print("  Di luar --maks-dosen   : {}".format(dibatasi))
     print("  Dipanggil scraper      : {}".format(len(dipanggil)))
     print("  Sukses (OK)            : {}".format(
         len([x for x in sukses if x[0]["status"] == STATUS_OK])))
     print("  Sukses (OK_RAW)        : {}".format(
         len([x for x in sukses if x[0]["status"] == STATUS_OK_RAW])))
     print("  Gagal                  : {}".format(len(gagal)))
+    if sisa:
+        print("  Sisa antrean tidak diproses: {} (tidak dicatat di progres; "
+              "jalankan lagi dengan --lanjut)".format(sisa))
+    if penulis.backup:
+        print("  Backup roster          : {}".format(penulis.backup))
 
     # Penambah nilai: kalau DB bisa dibaca, tunjukkan mana yang
     # LOADED vs SKIPPED. Gagal membaca DB jangan pernah crash.
@@ -1432,9 +1883,8 @@ def main(argv=None):
         print()
         print("  DOSEN YANG GAGAL:")
         for record, nama, uid in gagal:
-            print("    - {} ({}): {} exit={}".format(
-                nama, uid, record["status"],
-                record["exit_code"] if record["exit_code"] != "" else "-"))
+            print("    - {} ({}): {} {}".format(
+                nama, uid, record["status"], record["catatan"]))
 
     if terputus:
         print()
@@ -1453,14 +1903,15 @@ def main(argv=None):
                   else "database tidak siap"))
         return berhenti_prapemeriksaan
 
-    if berhenti_rate_limit:
-        # HTTP 429: ringkasan tetap dicetak (sudah di atas), lalu
-        # batch keluar dengan kode 1 - BUKAN 130 (ini bukan interupsi
-        # pengguna) dan BUKAN 0 (ada pekerjaan yang belum selesai).
+    if berhenti_roster:
+        return EXIT_ROSTER
+
+    if berhenti_rate_limit or berhenti_blokir:
         print()
-        print("  Batch dihentikan karena HTTP 429 (rate limit). "
-              "Ringkasan di atas tetap valid; jalankan lagi dengan "
-              "--lanjut untuk melanjutkan sisanya.")
+        print("  Batch dihentikan karena {}. Ringkasan di atas tetap "
+              "valid; jalankan lagi dengan --lanjut untuk melanjutkan "
+              "sisanya.".format("HTTP 429 (rate limit)" if berhenti_rate_limit
+                                else "status BLOCKED"))
 
     if gagal:
         return 1

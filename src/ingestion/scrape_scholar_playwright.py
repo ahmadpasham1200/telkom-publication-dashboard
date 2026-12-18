@@ -156,15 +156,20 @@ def _classify_status(*, has_data, blocked, network_error, parse_error,
 
 
 def _make_data(scholar_id, name, h_index, rows, failures,
-               domain, batches, elapsed):
+               domain, batches, elapsed, ambil_detail=None, mode_ambil=None):
     """Bentuk bagian `data` dari run envelope.
 
     Selain isi publikasi, `data` juga menyimpan diagnostik run: domain
     Scholar yang dipakai, jumlah batch yang termuat, dan durasi eksekusi
     dalam detik. Diagnostik ini sengaja diletakkan di dalam `data`,
     bukan di envelope, karena bentuk envelope dikunci 9 kunci.
+
+    `ambil_detail` dan `mode_ambil` hanya PENCATAT mode run (tidak
+    memengaruhi scraping): mode_ambil 'penuh' | 'incremental' |
+    'tanpa_detail'. Dipakai run_batch sebagai bukti status roster.
+    Kunci hanya ditulis bila nilainya diberikan.
     """
-    return {
+    data = {
         "scholar_id": scholar_id,
         "name": name,
         "h_index": h_index,
@@ -175,6 +180,11 @@ def _make_data(scholar_id, name, h_index, rows, failures,
         "batches": batches,
         "elapsed": elapsed,
     }
+    if ambil_detail is not None:
+        data["ambil_detail"] = bool(ambil_detail)
+    if mode_ambil is not None:
+        data["mode_ambil"] = mode_ambil
+    return data
 
 
 def _make_envelope(*, run_id, started_at, status, records_fetched,
@@ -1663,6 +1673,11 @@ async def scrape_scholar(uid, headless=True, verbose=True, max_batches=MAX_BATCH
     # tersimpan (dihitung setelah filter, dibaca _envelope)
     tanpa_publikasi_baru = False
 
+    # Pencatat mode run (tidak mengubah perilaku): disimpan di data.
+    mode_ambil = ("tanpa_detail" if not ambil_detail else
+                  "incremental" if judul_sudah_tersimpan is not None else
+                  "penuh")
+
     def _envelope():
         """Bangun run envelope dari state saat ini."""
         has_data = bool(all_rows)
@@ -1689,7 +1704,9 @@ async def scrape_scholar(uid, headless=True, verbose=True, max_batches=MAX_BATCH
             )
         data = _make_data(uid, name, h_index, all_rows, failures,
                           used_domain, batches,
-                          time.perf_counter() - t_start) if has_data else None
+                          time.perf_counter() - t_start,
+                          ambil_detail=ambil_detail,
+                          mode_ambil=mode_ambil) if has_data else None
         return _make_envelope(
             run_id=run_id,
             started_at=started_at,

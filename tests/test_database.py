@@ -1955,6 +1955,61 @@ def test_g2b_sembilan_kunci_di_semua_jalur_return(monkeypatch):
                     kunci, statistik["status"]))
 
 
+def test_pemuat_mengabaikan_kunci_mode_dan_kunci_tak_dikenal(monkeypatch):
+    """Gerbang 6 (opsi c): data.ambil_detail / data.mode_ambil (dan kunci
+    lain yang tidak dikenal) tidak mengganggu pemuat. Jalur raw-only,
+    SKIPPED, dan loaded tetap berhasil; write_raw_scrape_result menyimpan
+    envelope apa adanya (kunci baru ikut tersimpan di JSON RAW, tanpa
+    migrasi)."""
+    import json
+
+    data_uji = {
+        "name": "Budi Santoso",
+        "rows": [{"title": "Publikasi Satu", "detail_title": "Publikasi Satu",
+                  "detail_authors": "Budi Santoso"}],
+        "ambil_detail": True,
+        "mode_ambil": "penuh",
+        "kunci_tak_dikenal": {"bersarang": [1, 2]},
+    }
+
+    raw = _KoneksiRawPalsu()
+    statistik_raw = postgres.load_scholar_run(
+        _envelope_uji(data=data_uji), scholar_id="ID_A",
+        raw_conn=raw, raw_only=True)
+    assert statistik_raw["status"] == postgres.STATUS_RAW_ONLY
+    assert statistik_raw["penyimpanan_author"] == "tersimpan"
+    hasil = [c for c in raw.perintah if c["tabel"] == "scholar_scrape_result"]
+    assert len(hasil) == 1
+    tersimpan = [v for v in hasil[0]["params"].values()
+                 if isinstance(v, (dict, str)) and "mode_ambil" in str(v)]
+    assert tersimpan, "envelope dengan kunci mode harus tersimpan di RAW"
+    isi = tersimpan[0] if isinstance(tersimpan[0], dict) else json.loads(tersimpan[0])
+    assert isi["data"]["mode_ambil"] == "penuh"
+    assert isi["data"]["ambil_detail"] is True
+
+    statistik_skip = postgres.load_scholar_run(
+        _envelope_uji(data=None, status="BLOCKED"), scholar_id="ID_A",
+        raw_conn=_KoneksiRawPalsu())
+    assert statistik_skip["status"] == postgres.STATUS_SKIPPED
+
+    def core_palsu(core, conn=None, run_id=None, profil=None,
+                   baris_referensi=None):
+        stat = postgres._stats_kosong()
+        stat["status"] = postgres.STATUS_LOADED
+        return stat
+
+    monkeypatch.setattr(postgres, "load_core_rows", core_palsu)
+    statistik_loaded = postgres.load_scholar_run(
+        _envelope_uji(data=dict(data_uji, mode_ambil="incremental")),
+        scholar_id="ID_A", conn=object(), raw_conn=_KoneksiRawPalsu())
+    assert statistik_loaded["status"] == postgres.STATUS_LOADED
+
+    # to_core_rows (transform) juga tidak tersandung kunci baru.
+    from src.transformation.publications import to_core_rows
+    core = to_core_rows(_envelope_uji(data=data_uji))
+    assert core is not None
+
+
 # ============================================================
 # Kolom RAW detail_doi (Tahap 1) - tanpa database
 # ============================================================
