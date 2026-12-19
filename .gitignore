@@ -38,3 +38,6 @@ docker/data/
 *.jsonl
 *.dump
 *.backup
+
+# Cache dan penghitung pemakaian SerpApi (respons mentah, tanpa kunci API)
+/cache/

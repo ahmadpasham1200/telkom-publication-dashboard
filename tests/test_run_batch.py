@@ -2297,7 +2297,15 @@ def _opsi_tabel(path, judul):
 
 
 _CONTOH_NILAI = {"--maks-dosen": "2", "--mulai": "1", "--jeda": "1",
-                 "--cooldown-jam": "1", "--batch": "1", "--tampil": "0"}
+                 "--cooldown-jam": "1", "--batch": "1", "--tampil": "0",
+                 "--sumber": "playwright", "--maks-panggilan": "1",
+                 "--kuota-bulanan": "250"}
+
+# Opsi SerpApi hanya sah bersama --sumber serpapi (aturan
+# periksa_argumen_sumber): pasangan wajibnya ikut di-parse.
+_PASANGAN_WAJIB = {"--maks-panggilan": ["--sumber=serpapi"],
+                   "--kuota-bulanan": ["--sumber=serpapi", "--maks-panggilan=1"],
+                   "--detail-serpapi": ["--sumber=serpapi", "--maks-panggilan=1"]}
 
 
 @pytest.mark.parametrize("path,judul", [
@@ -2316,4 +2324,5 @@ def test_opsi_terdokumentasi_sama_dengan_parse_args(monkeypatch, path, judul):
         argv = [opsi]
         if aksi[opsi].nargs != 0:
             argv.append(_CONTOH_NILAI.get(opsi, "x"))
+        argv.extend(_PASANGAN_WAJIB.get(opsi, []))
         run_batch.parse_args(argv)  # tidak boleh SystemExit

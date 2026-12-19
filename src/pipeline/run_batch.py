@@ -169,6 +169,9 @@ _PETA_STATUS = {
     1: STATUS_GAGAL_LOAD,
     2: STATUS_GAGAL_SCRAPE,
     3: STATUS_GAGAL_SCRAPE,  # 3 = HTTP 429 rate limit
+    # 8 = galat SerpApi (envelope tersimpan): GAGAL_SCRAPE, lalu SELURUH
+    # batch berhenti (tanpa percobaan ulang).
+    run_pipeline.EXIT_SERPAPI_GALAT: STATUS_GAGAL_SCRAPE,
 }
 
 # Exit code pemeriksaan awal (4 = cooldown aktif, 5 = database tidak
@@ -184,7 +187,16 @@ def _sensor(exc, url):
 KODE_PRAPEMERIKSAAN = frozenset({
     run_pipeline.EXIT_COOLDOWN,
     run_pipeline.EXIT_DB_TIDAK_SIAP,
+    # 7 = SerpApi berhenti SEBELUM panggilan (batas/kuota/kunci): dosen
+    # itu belum diproses, jadi diperlakukan seperti 4/5.
+    run_pipeline.EXIT_SERPAPI_BERHENTI,
 })
+
+_PESAN_PRAPEMERIKSAAN = {
+    run_pipeline.EXIT_COOLDOWN: "cooldown aktif",
+    run_pipeline.EXIT_DB_TIDAK_SIAP: "database tidak siap",
+    run_pipeline.EXIT_SERPAPI_BERHENTI: "batas panggilan atau kuota SerpApi tercapai",
+}
 
 
 def _status_dari_exit(exit_code, raw_only):
@@ -360,6 +372,16 @@ def baca_daftar(file_path: str) -> list:
 #   Run incremental atau tanpa_detail bukan bukti. Kegagalan sesudah
 #   bukti TIDAK menurunkan status (buktinya tetap ada); "Sudah" tanpa
 #   bukti sama sekali diturunkan menjadi "Belum" dengan peringatan.
+#
+#   SerpApi (Opsi C, keputusan pengguna): serpapi_daftar (ambil_detail
+#   false) dan serpapi_incremental bukan bukti. serpapi_penuh dan
+#   serpapi_lanjutan menjadi bukti hanya bila SUCCESS dengan
+#   records_failed 0: run berarti daftar terbaca utuh dan SETIAP judul
+#   yang belum berdetail mendapat detail (judul yang dilewati
+#   serpapi_lanjutan sudah berdetail di RAW). Run detail yang berhenti di
+#   tengah (batas/kuota/galat -> PARTIAL_SUCCESS) atau punya failure
+#   tidak menaikkan status; ia hanya dilaporkan terpisah
+#   (bukti_detail_serpapi_parsial_dari_db).
 
 NAMA_KOLOM_STATUS = "Status Scraping"
 STATUS_SUDAH = "Sudah"
@@ -605,7 +627,8 @@ def bukti_status_dari_db(scholar_ids, url=None) -> dict:
         "          AND jsonb_typeof(raw_envelope->'data'->'ambil_detail') = 'boolean' "
         "          AND (raw_envelope->'data'->>'ambil_detail')::boolean "
         "          AND coalesce(raw_envelope->'data'->>'mode_ambil', '') "
-        "              NOT IN ('incremental', 'tanpa_detail')) AS bukti_mode, "
+        "              NOT IN ('incremental', 'tanpa_detail', "
+        "                      'serpapi_incremental')) AS bukti_mode, "
         "  bool_or(status = 'SUCCESS' "
         "          AND (raw_envelope->>'records_failed')::int = 0 "
         "          AND jsonb_typeof(raw_envelope->'data') = 'object' "
@@ -631,6 +654,80 @@ def bukti_status_dari_db(scholar_ids, url=None) -> dict:
         return hasil
     finally:
         conn.close()
+
+
+def bukti_daftar_serpapi_dari_db(scholar_ids, url=None) -> set:
+    """Opsi C (keputusan pengguna): himpunan scholar_id yang punya run
+    SerpApi daftar-saja (source 'serpapi', mode_ambil 'serpapi_daftar')
+    berstatus SUCCESS dengan records_failed 0. Ini bukti TERPISAH:
+    hanya dilaporkan, TIDAK pernah menaikkan `Status Scraping` (Sudah
+    tetap berarti daftar + detail lengkap; run SerpApi daftar-saja
+    memang tidak lolos bukti_status_dari_db karena ambil_detail false).
+    Hanya SELECT."""
+    if not scholar_ids:
+        return set()
+    import sqlalchemy as sa
+    from src.loading.postgres import connect
+    sql = sa.text(
+        "SELECT DISTINCT scholar_id FROM raw.scholar_scrape_result "
+        "WHERE scholar_id IN :ids "
+        "  AND status = 'SUCCESS' "
+        "  AND raw_envelope->>'source' = 'serpapi' "
+        "  AND (raw_envelope->>'records_failed')::int = 0 "
+        "  AND jsonb_typeof(raw_envelope->'data') = 'object' "
+        "  AND raw_envelope->'data'->>'mode_ambil' = 'serpapi_daftar'"
+    ).bindparams(sa.bindparam("ids", expanding=True))
+    conn = connect(url=url)
+    try:
+        return {r[0] for r in conn.execute(sql, {"ids": list(scholar_ids)})}
+    finally:
+        conn.close()
+
+
+def bukti_detail_serpapi_parsial_dari_db(scholar_ids, url=None) -> set:
+    """Opsi C: himpunan scholar_id yang punya run detail SerpApi
+    (serpapi_penuh / serpapi_lanjutan, data tersimpan) yang BELUM lengkap:
+    status bukan SUCCESS (berhenti di tengah karena batas, kuota, atau
+    galat) atau records_failed > 0. Bukti TERPISAH: hanya dilaporkan,
+    TIDAK pernah menaikkan `Status Scraping`. Hanya SELECT."""
+    if not scholar_ids:
+        return set()
+    import sqlalchemy as sa
+    from src.loading.postgres import connect
+    sql = sa.text(
+        "SELECT DISTINCT scholar_id FROM raw.scholar_scrape_result "
+        "WHERE scholar_id IN :ids "
+        "  AND raw_envelope->>'source' = 'serpapi' "
+        "  AND jsonb_typeof(raw_envelope->'data') = 'object' "
+        "  AND raw_envelope->'data'->>'mode_ambil' IN ('serpapi_penuh', 'serpapi_lanjutan') "
+        "  AND NOT (status = 'SUCCESS' "
+        "           AND coalesce((raw_envelope->>'records_failed')::int, 0) = 0)"
+    ).bindparams(sa.bindparam("ids", expanding=True))
+    conn = connect(url=url)
+    try:
+        return {r[0] for r in conn.execute(sql, {"ids": list(scholar_ids)})}
+    finally:
+        conn.close()
+
+
+def cetak_bukti_daftar_serpapi(scholar_ids, bukti, url=None, sumber=None):
+    """Cetak jumlah dosen yang hanya punya bukti SerpApi terpisah (status
+    tetap Belum): daftar-saja, dan detail yang belum lengkap. Hanya bila
+    --sumber serpapi, supaya keluaran dan akses database alur lama tidak
+    berubah. Gagal membaca bukti ini hanya peringatan."""
+    if sumber != run_pipeline.SUMBER_SERPAPI:
+        return
+    try:
+        daftar = bukti_daftar_serpapi_dari_db(scholar_ids, url=url)
+        parsial = bukti_detail_serpapi_parsial_dari_db(scholar_ids, url=url)
+    except Exception as exc:
+        print("  (peringatan) Bukti SerpApi tidak terbaca: {}: {}".format(
+            type(exc).__name__, _sensor(exc, url)))
+        return
+    print("    Daftar SerpApi saja (bukti terpisah, status TIDAK dinaikkan): {}"
+          .format(len(daftar - set(bukti))))
+    print("    Detail SerpApi parsial (bukti terpisah, status TIDAK dinaikkan): {}"
+          .format(len(parsial - set(bukti))))
 
 
 def rencana_sinkron(info, bukti):
@@ -1121,10 +1218,32 @@ def parse_args(argv=None):
     p.add_argument("--paksa", action="store_true",
                    help="[diteruskan] Lewati pemeriksaan cooldown (TIDAK "
                         "disarankan; pemeriksaan database tetap jalan)")
-    return p.parse_args(argv)
+    p.add_argument("--sumber", choices=(run_pipeline.SUMBER_PLAYWRIGHT,
+                                        run_pipeline.SUMBER_SERPAPI),
+                   default=run_pipeline.SUMBER_PLAYWRIGHT,
+                   help="[diteruskan] Sumber data: playwright (default) "
+                        "atau serpapi (API berbayar; daftar-saja kecuali "
+                        "dengan --detail-serpapi)")
+    p.add_argument("--detail-serpapi", action="store_true",
+                   help="[diteruskan] Hanya dengan --sumber serpapi: ambil "
+                        "juga detail tiap publikasi (1 panggilan per "
+                        "publikasi, dihitung ke batas batch); judul yang "
+                        "sudah berdetail dilewati. Butuh migrasi sql/ddl/24")
+    p.add_argument("--maks-panggilan", type=run_pipeline._bilangan_positif,
+                   default=None,
+                   help="WAJIB untuk --sumber serpapi: batas keras panggilan "
+                        "API untuk SELURUH batch (sisa batas diteruskan ke "
+                        "tiap dosen)")
+    p.add_argument("--kuota-bulanan", type=run_pipeline._bilangan_positif,
+                   default=None,
+                   help="[diteruskan] Kuota bulanan paket SerpApi (default "
+                        "250); cadangan 20 panggilan tidak dipakai")
+    args = p.parse_args(argv)
+    run_pipeline.periksa_argumen_sumber(p, args)
+    return args
 
 
-def _argv_run_pipeline(args, uid: str) -> list:
+def _argv_run_pipeline(args, uid: str, maks_panggilan=None) -> list:
     """Susun argv untuk run_pipeline.main() untuk satu dosen.
 
     Selalu membawa `--id` dan `--diam`; `--tampil 0` dipasang bila
@@ -1173,6 +1292,16 @@ def _argv_run_pipeline(args, uid: str) -> list:
     argv.append("--cooldown-jam={}".format(args.cooldown_jam))
     if args.paksa:
         argv.append("--paksa")
+    # SerpApi: hanya ditambahkan bila dipilih, sehingga argv scraper
+    # Google tidak berubah. `maks_panggilan` = SISA batas batch untuk
+    # dosen ini (dihitung loop main()), bukan batas batch utuh.
+    if getattr(args, "sumber", None) == run_pipeline.SUMBER_SERPAPI:
+        argv.append("--sumber={}".format(run_pipeline.SUMBER_SERPAPI))
+        argv.append("--maks-panggilan={}".format(
+            maks_panggilan if maks_panggilan is not None else args.maks_panggilan))
+        argv.append("--kuota-bulanan={}".format(args.kuota_bulanan))
+        if getattr(args, "detail_serpapi", False):
+            argv.append("--detail-serpapi")
     return argv
 
 
@@ -1182,8 +1311,14 @@ def _garis(judul):
     print("=" * 60)
 
 
-def _proses_incremental(args, uid, baris_referensi):
+def _proses_incremental(args, uid, baris_referensi, maks_panggilan=None):
     """Jalur INCREMENTAL untuk dosen berstatus `sudah` di roster.
+
+    --sumber serpapi: daftar diambil lewat ambil_scholar_serpapi dengan
+    batas `maks_panggilan` (sisa batas batch); baris yang judulnya sudah
+    tersimpan dibuang dari envelope, sama seperti scraper. Berhenti
+    sebelum panggilan -> exit 7 tanpa menulis apa pun; galat SerpApi ->
+    envelope disimpan, exit 8 (batch berhenti).
 
     Berbeda dari jalur awal (run_pipeline.main penuh), jalur ini:
       1. Membaca judul yang SUDAH tersimpan di RAW untuk uid itu
@@ -1216,9 +1351,13 @@ def _proses_incremental(args, uid, baris_referensi):
     berstatus None dengan exit_code 4 atau 5 dan TIDAK ada yang ditulis:
     progress maupun roster dibiarkan; loop main() menghentikan batch.
     """
+    pakai_serpapi = getattr(args, "sumber", None) == run_pipeline.SUMBER_SERPAPI
     # ---------- 0: pemeriksaan awal (database + cooldown) ----------
     kode_periksa = run_pipeline.periksa_sebelum_scrape(
-        cooldown_jam=args.cooldown_jam, paksa=args.paksa, url=args.url)
+        cooldown_jam=args.cooldown_jam, paksa=args.paksa, url=args.url,
+        **({"sumber": run_pipeline.SUMBER_SERPAPI} if pakai_serpapi else {}),
+        **({"detail_serpapi": True}
+           if pakai_serpapi and getattr(args, "detail_serpapi", False) else {}))
     if kode_periksa is not None:
         return {"status": None, "exit_code": kode_periksa,
                 "pesan_rate_limit": "", "status_run": "", "pemeriksaan": ""}
@@ -1242,14 +1381,36 @@ def _proses_incremental(args, uid, baris_referensi):
                 "pemeriksaan": "gagal_baca_judul"}
 
     # ---------- 3: scrape incremental ----------
-    max_batches = args.batch if args.batch is not None else MAX_BATCHES
-    envelope = asyncio.run(scrape_scholar(
-        uid,
-        headless=not args.headed,
-        verbose=not args.diam,
-        max_batches=max_batches,
-        judul_sudah_tersimpan=judul_set,
-    ))
+    info_serpapi = None
+    if pakai_serpapi:
+        from src.ingestion import ambil_scholar_serpapi as serpapi
+        envelope, info_serpapi = serpapi.ambil_scholar_serpapi(
+            uid,
+            maks_panggilan=(maks_panggilan if maks_panggilan is not None
+                            else args.maks_panggilan),
+            kuota_bulanan=args.kuota_bulanan,
+            judul_sudah_tersimpan=judul_set,
+            verbose=not args.diam,
+            # Detail hanya untuk judul baru (judul_set = judul yang sudah
+            # berdetail, aturan baca_judul_tersimpan).
+            ambil_detail=bool(getattr(args, "detail_serpapi", False)),
+        )
+        if envelope is None:
+            print("  BERHENTI sebelum panggilan SerpApi: {}.".format(
+                serpapi.PESAN_BERHENTI.get(info_serpapi["berhenti"],
+                                           info_serpapi["berhenti"])))
+            return {"status": None,
+                    "exit_code": run_pipeline.EXIT_SERPAPI_BERHENTI,
+                    "pesan_rate_limit": "", "status_run": "", "pemeriksaan": ""}
+    else:
+        max_batches = args.batch if args.batch is not None else MAX_BATCHES
+        envelope = asyncio.run(scrape_scholar(
+            uid,
+            headless=not args.headed,
+            verbose=not args.diam,
+            max_batches=max_batches,
+            judul_sudah_tersimpan=judul_set,
+        ))
 
     # ---------- 4: load (cermin TAHAP 2 run_pipeline) ----------
     conn_core = None
@@ -1312,6 +1473,16 @@ def _proses_incremental(args, uid, baris_referensi):
         pemeriksaan = "gagal"
         status = STATUS_GAGAL_SCRAPE
         exit_code_simpan = 2
+
+    if info_serpapi is not None and info_serpapi.get("berhenti") == "galat_serpapi":
+        # Galat SerpApi (envelope sudah tersimpan di raw): batch berhenti,
+        # tanpa percobaan ulang. Data parsial (PARTIAL_SUCCESS) tetap
+        # dicatat sebagai run yang dimuat, tetapi batch tetap berhenti.
+        exit_code_simpan = run_pipeline.EXIT_SERPAPI_GALAT
+        if status_run not in ("SUCCESS", "PARTIAL_SUCCESS"):
+            status = STATUS_GAGAL_SCRAPE
+        print("  Galat SerpApi ({}); tidak ada percobaan ulang; batch akan "
+              "berhenti.".format(info_serpapi.get("jenis_galat")))
 
     print("  Incremental: {} publikasi baru; pemeriksaan {}.".format(
         len(rows), pemeriksaan))
@@ -1397,8 +1568,11 @@ def _jalankan_sinkron(args):
             type(exc).__name__, _sensor(exc, args.url)), file=sys.stderr)
         return run_pipeline.EXIT_DB_TIDAK_SIAP
     h = rencana_sinkron(info, bukti)
+    ids_roster = sorted({b[1] for b in info["baris"]})
     if args.dry_run:
         cetak_rencana_sinkron(h, "DRY-RUN sinkronisasi (tidak ada yang ditulis)")
+        cetak_bukti_daftar_serpapi(ids_roster, bukti, url=args.url,
+                                   sumber=args.sumber)
         return 0
     if info["ganda"]:
         _tolak_ganda(info)
@@ -1418,6 +1592,8 @@ def _jalankan_sinkron(args):
             type(exc).__name__), file=sys.stderr)
         return EXIT_ROSTER
     cetak_rencana_sinkron(h)
+    cetak_bukti_daftar_serpapi(ids_roster, bukti, url=args.url,
+                                   sumber=args.sumber)
     if h["sudah_ke_belum"]:
         print("  PERINGATAN: {} dosen berstatus Sudah tanpa bukti di database "
               "target diturunkan menjadi Belum.".format(h["sudah_ke_belum"]))
@@ -1495,12 +1671,33 @@ def _main_terkunci(args, info):
     # Pemeriksaan yang sama diulang per dosen (di run_pipeline.main
     # dan _proses_incremental), sehingga 429/blokir yang tercatat di
     # tengah batch menghentikan dosen berikutnya.
+    pakai_serpapi = getattr(args, "sumber", None) == run_pipeline.SUMBER_SERPAPI
     kode_periksa = run_pipeline.periksa_sebelum_scrape(
-        cooldown_jam=args.cooldown_jam, paksa=args.paksa, url=args.url)
+        cooldown_jam=args.cooldown_jam, paksa=args.paksa, url=args.url,
+        **({"sumber": run_pipeline.SUMBER_SERPAPI} if pakai_serpapi else {}),
+        **({"detail_serpapi": True}
+           if pakai_serpapi and getattr(args, "detail_serpapi", False) else {}))
     if kode_periksa is not None:
         print("  Batch tidak dimulai (exit {}). Excel roster dan file "
               "progress tidak diubah.".format(kode_periksa))
         return kode_periksa
+
+    # ---------- 0a'. BATAS PANGGILAN SERPAPI PER BATCH ----------
+    # --maks-panggilan berlaku untuk SELURUH batch: panggilan yang
+    # tercatat di penghitung lokal sejak batch dimulai dikurangkan, dan
+    # sisanya diteruskan ke tiap dosen. Cache hit tidak dihitung.
+    penghitung_serpapi = None
+    mulai_batch_iso = None
+    if pakai_serpapi:
+        from src.ingestion import ambil_scholar_serpapi as serpapi
+        penghitung_serpapi = serpapi.PenghitungKuota(
+            kuota_bulanan=args.kuota_bulanan)
+        mulai_batch_iso = serpapi.waktu_sekarang_iso()
+        print("  Sumber     : serpapi ({}); batas batch {} panggilan (daftar + "
+              "detail); sisa kuota bulan ini {} (kuota {} - cadangan {})".format(
+                  "daftar + detail" if args.detail_serpapi else "daftar-saja",
+                  args.maks_panggilan, penghitung_serpapi.sisa(),
+                  args.kuota_bulanan, serpapi.CADANGAN_KUOTA))
 
     # ---------- 0b. SINKRONISASI STATUS ROSTER ----------
     penulis = PenulisRoster(args.file)
@@ -1529,6 +1726,8 @@ def _main_terkunci(args, info):
                           type(exc).__name__, exc), file=sys.stderr)
                 return EXIT_ROSTER
             cetak_rencana_sinkron(h)
+            cetak_bukti_daftar_serpapi(sorted({b[1] for b in info["baris"]}),
+                                       bukti, url=args.url, sumber=args.sumber)
             if h["sudah_ke_belum"]:
                 print("  PERINGATAN: {} dosen berstatus Sudah tanpa bukti di "
                       "database target diturunkan menjadi Belum (backup: {})."
@@ -1627,6 +1826,9 @@ def _main_terkunci(args, info):
     # tidak ada GAGAL_SCRAPE dan roster tidak diubah, karena dosen itu
     # memang belum diproses.
     berhenti_prapemeriksaan = None
+    # Galat SerpApi (exit 8): batch berhenti setelah record dosen itu
+    # ditulis, tanpa percobaan ulang.
+    berhenti_serpapi_galat = False
     n = len(kandidat)
 
     try:
@@ -1637,6 +1839,19 @@ def _main_terkunci(args, info):
             status_run = ""
             pemeriksaan = ""
 
+            # Sisa batas panggilan SerpApi untuk dosen ini. Bila habis,
+            # batch berhenti SEBELUM dosen ini (seperti exit 7).
+            sisa_panggilan = None
+            if pakai_serpapi:
+                sisa_panggilan = args.maks_panggilan - penghitung_serpapi.jumlah_sejak(
+                    mulai_batch_iso)
+                if sisa_panggilan < 1:
+                    print("  Batas --maks-panggilan batch ({}) tercapai; dosen ini "
+                          "tidak diproses.".format(args.maks_panggilan))
+                    berhenti_prapemeriksaan = run_pipeline.EXIT_SERPAPI_BERHENTI
+                    dipanggil.pop()
+                    break
+
             # Mode per dosen ditentukan kolom `Status Scraping` roster,
             # BUKAN --ulang: --ulang hanya mengalahkan --lanjut (skip CSV
             # progress), tidak memaksa dosen "sudah" di-scrape penuh.
@@ -1645,7 +1860,10 @@ def _main_terkunci(args, info):
             if jalur == "incremental":
                 # ---------- jalur INCREMENTAL ----------
                 try:
-                    hasil = _proses_incremental(args, uid, daftar)
+                    hasil = (_proses_incremental(args, uid, daftar,
+                                                 maks_panggilan=sisa_panggilan)
+                             if pakai_serpapi else
+                             _proses_incremental(args, uid, daftar))
                     status = hasil["status"]
                     exit_code_simpan = hasil["exit_code"]
                     status_run = hasil["status_run"]
@@ -1654,6 +1872,8 @@ def _main_terkunci(args, info):
                         berhenti_prapemeriksaan = exit_code_simpan
                         dipanggil.pop()
                         break
+                    if exit_code_simpan == run_pipeline.EXIT_SERPAPI_GALAT:
+                        berhenti_serpapi_galat = True
                     if exit_code_simpan == 3:
                         # RATE_LIMITED: batch berhenti penuh.
                         berhenti_rate_limit = True
@@ -1691,7 +1911,8 @@ def _main_terkunci(args, info):
                         type(exc).__name__, _sensor(exc, args.url)))
             else:
                 # ---------- jalur AWAL (perilaku lama) ----------
-                argv_anak = _argv_run_pipeline(args, uid)
+                argv_anak = (_argv_run_pipeline(args, uid, maks_panggilan=sisa_panggilan)
+                             if pakai_serpapi else _argv_run_pipeline(args, uid))
                 try:
                     exit_code = run_pipeline.main(argv_anak)
                 except KeyboardInterrupt:
@@ -1720,6 +1941,8 @@ def _main_terkunci(args, info):
                         if exit_code == 3:
                             berhenti_rate_limit = True
                             uid_rate_limit = uid
+                        if exit_code == run_pipeline.EXIT_SERPAPI_GALAT:
+                            berhenti_serpapi_galat = True
                         print("  SystemExit(code={}) dari run_pipeline "
                               "ditangkap; batch tetap lanjut.".format(
                                   exit_code))
@@ -1753,6 +1976,10 @@ def _main_terkunci(args, info):
                         # setelah record dosen ini ditulis.
                         berhenti_rate_limit = True
                         uid_rate_limit = uid
+                    if exit_code == run_pipeline.EXIT_SERPAPI_GALAT:
+                        # Galat SerpApi: batch berhenti penuh setelah
+                        # record dosen ini ditulis, tanpa percobaan ulang.
+                        berhenti_serpapi_galat = True
                 # Status run terakhir (SUCCESS, BLOCKED, ...) dari RAW:
                 # untuk progres dan untuk berhenti saat BLOCKED. Jalur
                 # awal hanya menerima exit code (2 tidak membedakan
@@ -1809,6 +2036,10 @@ def _main_terkunci(args, info):
                       "saat memproses {}. Tidak ada retry.".format(uid))
                 break
             if berhenti_roster:
+                break
+            if berhenti_serpapi_galat:
+                print("\n  BERHENTI: galat SerpApi saat memproses {}. Tidak ada "
+                      "percobaan ulang.".format(uid))
                 break
 
             # Jeda antar iterasi; baris terakhir tidak perlu.
@@ -1898,13 +2129,19 @@ def _main_terkunci(args, info):
               "Dosen yang belum diproses tidak dicatat di progress dan "
               "status rosternya tidak diubah.".format(
                   berhenti_prapemeriksaan,
-                  "cooldown aktif" if berhenti_prapemeriksaan
-                  == run_pipeline.EXIT_COOLDOWN
-                  else "database tidak siap"))
+                  _PESAN_PRAPEMERIKSAAN.get(berhenti_prapemeriksaan,
+                                            "database tidak siap")))
         return berhenti_prapemeriksaan
 
     if berhenti_roster:
         return EXIT_ROSTER
+
+    if berhenti_serpapi_galat:
+        print()
+        print("  Batch dihentikan karena galat SerpApi (exit {}). Tidak ada "
+              "percobaan ulang; periksa error_message run terakhir di raw."
+              .format(run_pipeline.EXIT_SERPAPI_GALAT))
+        return run_pipeline.EXIT_SERPAPI_GALAT
 
     if berhenti_rate_limit or berhenti_blokir:
         print()

@@ -126,6 +126,8 @@ python -m src.pipeline.run_pipeline --id SCHOLAR_ID_ANDA --tanpa-detail
 | `--echo-sql` | Opsi log SQL pada koneksi yang menerima flag; tidak diteruskan ke writer RAW dan dapat mengekspos parameter pada log |
 | `--cooldown-jam` | Jendela cooldown setelah pembatasan akses, default 168 jam (7 hari); 0 = nonaktif. Lihat "Pemeriksaan awal dan cooldown" |
 | `--paksa` | Melewati pemeriksaan cooldown dengan peringatan; tidak melewati pemeriksaan database. Tidak disarankan |
+| `--sumber`, `--maks-panggilan`, `--kuota-bulanan` | `--sumber serpapi` (default `playwright`) mengambil halaman daftar lewat SerpApi, tanpa detail kecuali dengan `--detail-serpapi`; wajib `--maks-panggilan N`. Kunci dari `SERPAPI_API_KEY`. Respons dan penghitung pemakaian disimpan di `cache/serpapi/` (diabaikan Git). Exit 7 = berhenti sebelum panggilan (batas, kuota dikurangi cadangan 20, atau kunci tidak ada), exit 8 = galat SerpApi tanpa percobaan ulang |
+| `--detail-serpapi` | Hanya dengan `--sumber serpapi`: ambil juga detail tiap publikasi (view_citation, `hl=en`): penulis lengkap, sitasi per tahun, jurnal, volume, issue, halaman, penerbit, tanggal terbit, abstrak. Satu panggilan per publikasi, dihitung ke `--maks-panggilan` dan kuota bulanan; judul yang sudah berdetail di RAW dilewati. Butuh migrasi `sql/ddl/24_add_raw_scholar_citations_by_year.sql`; tanpa itu exit 5 sebelum panggilan apa pun |
 | `-h`, `--help` | Menampilkan bantuan tanpa memulai scraping |
 
 Referensi Excel yang tidak ada/tidak terbaca menonaktifkan verifikasi identitas tanpa menghentikan run. Nama dan ID yang belum dapat diverifikasi tidak boleh dianggap pasti milik pemilik profil.
@@ -190,6 +192,8 @@ Bentuk modul `python -m src.pipeline.run_batch` juga tersedia. Batch memakai fil
 | `--raw-only`, `--load-core` | Default RAW; pemrosesan lanjutan harus eksplisit |
 | `--url`, `--echo-sql` | Diteruskan; `--url` menjadi target tunggal seluruh batch dan tiap dosen |
 | `--cooldown-jam`, `--paksa` | Dipakai pada pemeriksaan awal batch dan diteruskan ke tiap dosen; default 168 jam |
+| `--sumber`, `--maks-panggilan`, `--kuota-bulanan` | `--sumber serpapi` mengambil daftar lewat SerpApi (tanpa detail kecuali dengan `--detail-serpapi`) dan wajib disertai `--maks-panggilan N`, batas panggilan API untuk seluruh batch. Kuota bulanan default 250, dengan cadangan 20 panggilan yang tidak dipakai. Cooldown Google tidak berlaku untuk SerpApi. Berhenti sebelum panggilan = exit 7, galat SerpApi = exit 8; keduanya menghentikan batch tanpa percobaan ulang |
+| `--detail-serpapi` | Diteruskan ke tiap dosen: detail SerpApi untuk judul yang belum berdetail (dosen Sudah: hanya judul baru). Panggilan detail ikut batas batch `--maks-panggilan`. Status Sudah hanya bila daftar + semua detail lengkap; run detail yang terhenti dilaporkan terpisah dan tidak menaikkan status |
 | `-h`, `--help` | Bantuan tanpa memulai batch |
 
 `--tanpa-detail` di batch hanya untuk dosen berstatus `belum` (scrape penuh) dan diteruskan ke tiap profil; kolom `detail_*` hasilnya kosong. Bila ada satu saja kandidat berstatus `sudah` (jalur incremental), batch ditolak dengan exit 2 sebelum scraping apa pun, karena publikasi baru akan tersimpan tanpa detail selamanya: run incremental berikutnya menganggap judulnya sudah ada. Batch tidak menyediakan `--referensi-dosen` sebagai argumen tersendiri; file `--file` selalu dipakai sebagai referensi.

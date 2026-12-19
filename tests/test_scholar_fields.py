@@ -245,6 +245,12 @@ def _siapkan_scholar(engine):
             sql = Path('sql/ddl/15_add_raw_scholar_detail_fields.sql').read_text(encoding='utf-8')
             cursor.execute(sql)
             cursor.execute(sql)
+            # Migrasi 24 (sitasi per tahun SerpApi): kolom tabel RAW yang
+            # dibaca utuh oleh tes ini; juga diulang untuk menguji idempoten.
+            sql24 = Path('sql/ddl/24_add_raw_scholar_citations_by_year.sql').read_text(
+                encoding='utf-8')
+            cursor.execute(sql24)
+            cursor.execute(sql24)
     finally:
         # Restore transactional mode before returning this connection to pool.
         raw.driver_connection.autocommit = False

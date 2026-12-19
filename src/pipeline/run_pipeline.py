@@ -96,6 +96,7 @@ for _stream in (sys.stdout, sys.stderr):
     except (AttributeError, ValueError):
         pass
 
+from src.ingestion import ambil_scholar_serpapi as serpapi  # noqa: E402
 from src.ingestion.scrape_scholar_playwright import (  # noqa: E402
     MAX_BATCHES,
     print_table,
@@ -106,8 +107,11 @@ from src.loading.postgres import (  # noqa: E402
     STATUS_RAW_ONLY,
     STATUS_SKIPPED,
     LoaderError,
+    KOLOM_RAW_OPSIONAL,
+    baca_judul_tersimpan,
     cek_koneksi_db,
     connect,
+    kolom_raw_opsional_hilang,
     load_scholar_run,
     run_pembatasan_terakhir,
     sensor_rahasia,
@@ -124,6 +128,19 @@ STATUS_RUN_GAGAL = {"BLOCKED", "TIMEOUT", "NO_DATA", "PARSING_ERROR",
 # Exit code pemeriksaan awal (sebelum browser dibuka).
 EXIT_COOLDOWN = 4
 EXIT_DB_TIDAK_SIAP = 5
+
+# Exit code khusus --sumber serpapi.
+# 7 = berhenti SEBELUM panggilan API (batas --maks-panggilan, kuota
+#     bulanan dikurangi cadangan, atau kunci tidak ada): tidak ada
+#     envelope, tidak ada yang ditulis ke database. Batch berhenti
+#     tanpa mencatat dosen itu (seperti exit 4/5).
+# 8 = galat dari SerpApi (autentikasi, kuota, jaringan, ...): envelope
+#     tersimpan di raw, tidak ada percobaan ulang; batch berhenti.
+EXIT_SERPAPI_BERHENTI = 7
+EXIT_SERPAPI_GALAT = 8
+
+SUMBER_PLAYWRIGHT = "playwright"
+SUMBER_SERPAPI = "serpapi"
 
 # Jendela cooldown bawaan setelah pembatasan akses tercatat: 7 hari.
 # Pembatasan 429 sebelumnya terbukti bertahan sedikitnya 13 hari;
@@ -157,6 +174,12 @@ def parse_args(argv=None):
             "      Browser tidak dibuka. --paksa melewati pemeriksaan ini\n"
             "  5   database tidak siap (koneksi/query pemeriksaan awal\n"
             "      gagal); browser tidak dibuka. --paksa tidak berlaku\n"
+            "  7   (--sumber serpapi) berhenti sebelum panggilan API:\n"
+            "      batas --maks-panggilan, kuota bulanan dikurangi\n"
+            "      cadangan, atau SERPAPI_API_KEY tidak ada; tidak ada\n"
+            "      yang ditulis ke database\n"
+            "  8   (--sumber serpapi) galat dari SerpApi; envelope\n"
+            "      tersimpan di raw, tidak ada percobaan ulang\n"
             "  130 dibatalkan pengguna (Ctrl+C)\n"
             "\n"
             "Status run:\n"
@@ -220,7 +243,59 @@ def parse_args(argv=None):
     p.add_argument("--paksa", action="store_true",
                    help="Lewati pemeriksaan cooldown (TIDAK disarankan; "
                         "pemeriksaan database tetap dijalankan)")
-    return p.parse_args(argv)
+    p.add_argument("--sumber", choices=(SUMBER_PLAYWRIGHT, SUMBER_SERPAPI),
+                   default=SUMBER_PLAYWRIGHT,
+                   help="Sumber data: playwright (scraper browser, "
+                        "default) atau serpapi (API berbayar; daftar "
+                        "saja, kecuali dengan --detail-serpapi)")
+    p.add_argument("--detail-serpapi", action="store_true",
+                   help="Hanya dengan --sumber serpapi: ambil juga detail "
+                        "tiap publikasi (view_citation; 1 panggilan per "
+                        "publikasi, dihitung ke --maks-panggilan). Judul "
+                        "yang sudah berdetail di RAW dilewati. Butuh "
+                        "migrasi sql/ddl/24")
+    p.add_argument("--maks-panggilan", type=_bilangan_positif, default=None,
+                   help="WAJIB untuk --sumber serpapi: batas keras "
+                        "panggilan API SerpApi pada run ini (tanpa "
+                        "nilai bawaan)")
+    p.add_argument("--kuota-bulanan", type=_bilangan_positif, default=None,
+                   help="Kuota bulanan paket SerpApi (default 250); run "
+                        "berhenti sebelum melewati kuota dikurangi "
+                        "cadangan 20 panggilan")
+    args = p.parse_args(argv)
+    periksa_argumen_sumber(p, args)
+    return args
+
+
+def _bilangan_positif(teks):
+    """Tipe argparse: bilangan bulat >= 1."""
+    try:
+        nilai = int(teks)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "harus bilangan bulat, bukan {!r}".format(teks))
+    if nilai < 1:
+        raise argparse.ArgumentTypeError("harus >= 1, bukan {}".format(nilai))
+    return nilai
+
+
+def periksa_argumen_sumber(parser, args):
+    """Aturan argumen --sumber (dipakai juga run_batch). Pelanggaran ->
+    parser.error (SystemExit 2) sebelum apa pun dijalankan."""
+    if args.sumber == SUMBER_SERPAPI:
+        if args.maks_panggilan is None:
+            parser.error("--sumber serpapi wajib disertai --maks-panggilan N")
+        if args.kuota_bulanan is None:
+            args.kuota_bulanan = serpapi.KUOTA_BULANAN_BAWAAN
+        if args.kuota_bulanan <= serpapi.CADANGAN_KUOTA:
+            parser.error("--kuota-bulanan harus lebih besar dari cadangan {} "
+                         "panggilan".format(serpapi.CADANGAN_KUOTA))
+        if getattr(args, "detail_serpapi", False) and getattr(args, "tanpa_detail", False):
+            parser.error("--detail-serpapi tidak boleh bersama --tanpa-detail")
+    elif (args.maks_panggilan is not None or args.kuota_bulanan is not None
+          or getattr(args, "detail_serpapi", False)):
+        parser.error("--maks-panggilan, --kuota-bulanan, dan --detail-serpapi "
+                     "hanya untuk --sumber serpapi")
 
 
 def _jam_nonnegatif(teks):
@@ -325,7 +400,8 @@ def _format_sisa(sisa):
 
 
 def periksa_sebelum_scrape(cooldown_jam=COOLDOWN_JAM_DEFAULT, paksa=False,
-                           sekarang=None, url=None):
+                           sekarang=None, url=None, sumber=SUMBER_PLAYWRIGHT,
+                           detail_serpapi=False):
     """Pemeriksaan awal SEBELUM browser dibuka. Hanya SELECT.
 
     1. Database bisa dihubungi (cek_koneksi_db). Target-nya `url`
@@ -339,9 +415,32 @@ def periksa_sebelum_scrape(cooldown_jam=COOLDOWN_JAM_DEFAULT, paksa=False,
     Nilai balik: None bila boleh lanjut, EXIT_DB_TIDAK_SIAP (5) atau
     EXIT_COOLDOWN (4) bila harus berhenti. Pesan dicetak di sini.
     `sekarang` (UTC tanpa zona) hanya untuk tes.
+
+    `sumber` = serpapi: HANYA langkah 1. Cooldown adalah pembatasan
+    Google terhadap alamat asal scraper browser; permintaan SerpApi
+    tidak berasal dari alamat itu, jadi pembatasan Google tidak
+    memblokir SerpApi. (Arah sebaliknya dijaga run_pembatasan_terakhir:
+    run SerpApi tidak pernah dihitung sebagai pembatasan.)
+
+    `detail_serpapi`: juga memastikan kolom RAW opsional (migrasi
+    sql/ddl/24, sitasi per tahun) sudah ada. Tanpa itu penyimpanan
+    detail gagal SETELAH kuota terpakai, jadi run berhenti di sini
+    (exit 5) sebelum panggilan apa pun.
     """
     try:
         cek_koneksi_db(url=url)
+        if sumber == SUMBER_SERPAPI:
+            hilang = kolom_raw_opsional_hilang(url=url) if detail_serpapi else []
+            if hilang:
+                sys.stdout.flush()
+                print("DATABASE BELUM SIAP untuk detail SerpApi: kolom {} belum "
+                      "ada di raw.scholar_publication. Terapkan {} lebih dulu. "
+                      "Tidak ada panggilan SerpApi.".format(
+                          ", ".join(hilang),
+                          ", ".join(KOLOM_RAW_OPSIONAL[k] for k in hilang)),
+                      file=sys.stderr)
+                return EXIT_DB_TIDAK_SIAP
+            return None
         pembatasan = run_pembatasan_terakhir(url=url)
     except Exception as exc:
         sys.stdout.flush()
@@ -396,11 +495,22 @@ def main(argv=None):
     # lihat _baca_referensi.
     baris_referensi, alasan_referensi = _baca_referensi(args.referensi_dosen)
 
+    pakai_serpapi = args.sumber == SUMBER_SERPAPI
+    detail_serpapi = pakai_serpapi and args.detail_serpapi
+
     _garis("PIPELINE SCRAPE -> POSTGRESQL")
     print("  Scholar ID : {}".format(args.uid))
+    if pakai_serpapi:
+        print("  Sumber     : serpapi ({}; maks {} panggilan API; "
+              "kuota {}/bulan dikurangi cadangan {})".format(
+                  "daftar + detail" if detail_serpapi else "daftar-saja",
+                  args.maks_panggilan, args.kuota_bulanan,
+                  serpapi.CADANGAN_KUOTA))
     print("  Mode       : {}".format("headed" if args.headed else "headless"))
     print("  Detail     : {}".format(
-        "TIDAK diambil (--tanpa-detail)" if args.tanpa_detail else "diambil"))
+        "diambil lewat SerpApi (judul yang sudah berdetail dilewati)" if detail_serpapi
+        else "TIDAK diambil (serpapi tanpa --detail-serpapi)" if pakai_serpapi
+        else "TIDAK diambil (--tanpa-detail)" if args.tanpa_detail else "diambil"))
     print("  Batas batch: {}".format(args.batch))
     print("  Raw-only   : {}".format(
         "YA (default; berhenti setelah raw)" if args.raw_only
@@ -425,27 +535,65 @@ def main(argv=None):
     # Google Scholar dan tanpa menulis ke database.
     _garis("TAHAP 0 - PEMERIKSAAN AWAL")
     try:
+        # `sumber` hanya dikirim untuk serpapi: panggilan untuk scraper
+        # Google tetap persis seperti sebelumnya.
         kode_periksa = periksa_sebelum_scrape(
-            cooldown_jam=args.cooldown_jam, paksa=args.paksa, url=args.url)
+            cooldown_jam=args.cooldown_jam, paksa=args.paksa, url=args.url,
+            **({"sumber": SUMBER_SERPAPI} if pakai_serpapi else {}),
+            **({"detail_serpapi": True} if detail_serpapi else {}))
     except KeyboardInterrupt:
         print("\nDibatalkan pengguna. Tidak ada yang ditulis ke database.")
         return 130
     if kode_periksa is not None:
         return kode_periksa
     print("  Pemeriksaan awal lolos: database siap{}.".format(
-        "; cooldown dilewati dengan --paksa" if args.paksa
+        "; cooldown Google tidak berlaku untuk SerpApi" if pakai_serpapi
+        else "; cooldown dilewati dengan --paksa" if args.paksa
         else ", tidak ada cooldown aktif"))
 
     # ---------- TAHAP 1: SCRAPE ----------
     _garis("TAHAP 1 - SCRAPE")
+    info_serpapi = None
+    judul_berdetail = None
+    if detail_serpapi:
+        # Jalur penuh melewati judul yang SUDAH berdetail di RAW (aturan
+        # baca_judul_tersimpan), supaya run yang terhenti tidak membayar
+        # ulang. Tanpa himpunan ini detail lama bisa dibayar ulang, jadi
+        # gagal membaca = berhenti sebelum panggilan.
+        try:
+            from src.ingestion.scrape_scholar_playwright import normalisasi_judul
+            judul_berdetail = {normalisasi_judul(j)
+                               for j in baca_judul_tersimpan(args.uid, url=args.url)}
+        except Exception as exc:
+            sys.stdout.flush()
+            print("DATABASE TIDAK SIAP: judul berdetail tidak terbaca: {}: {}".format(
+                type(exc).__name__, sensor_rahasia(exc, args.url)), file=sys.stderr)
+            print("Tidak ada panggilan SerpApi.", file=sys.stderr)
+            return EXIT_DB_TIDAK_SIAP
     try:
-        envelope = asyncio.run(scrape_scholar(
-            args.uid,
-            headless=not args.headed,
-            verbose=not args.diam,
-            max_batches=args.batch,
-            ambil_detail=not args.tanpa_detail,
-        ))
+        if pakai_serpapi:
+            envelope, info_serpapi = serpapi.ambil_scholar_serpapi(
+                args.uid,
+                maks_panggilan=args.maks_panggilan,
+                kuota_bulanan=args.kuota_bulanan,
+                verbose=not args.diam,
+                **({"ambil_detail": True, "judul_berdetail": judul_berdetail}
+                   if detail_serpapi else {}),
+            )
+            if envelope is None:
+                print("\nBERHENTI sebelum panggilan SerpApi: {}. Tidak ada "
+                      "yang ditulis ke database.".format(
+                          serpapi.PESAN_BERHENTI.get(info_serpapi["berhenti"],
+                                                     info_serpapi["berhenti"])))
+                return EXIT_SERPAPI_BERHENTI
+        else:
+            envelope = asyncio.run(scrape_scholar(
+                args.uid,
+                headless=not args.headed,
+                verbose=not args.diam,
+                max_batches=args.batch,
+                ambil_detail=not args.tanpa_detail,
+            ))
     except KeyboardInterrupt:
         print("\nDibatalkan pengguna. Tidak ada yang ditulis ke database.")
         return 130
@@ -536,6 +684,15 @@ def main(argv=None):
             statistik.get("author_dilewati_konflik")))
         print("    penyimpanan_author       : {}".format(
             statistik.get("penyimpanan_author")))
+
+    if info_serpapi is not None and info_serpapi.get("berhenti") == serpapi.BERHENTI_GALAT:
+        # Galat SerpApi: envelope (dan data parsial bila ada) sudah
+        # tersimpan di raw. Tidak ada percobaan ulang; batch berhenti.
+        print()
+        print("  SerpApi            : galat ({}); tidak ada percobaan ulang."
+              .format(info_serpapi.get("jenis_galat")))
+        print("  Exit code          : {}".format(EXIT_SERPAPI_GALAT))
+        return EXIT_SERPAPI_GALAT
 
     if statistik.get("status") == STATUS_LOADED:
         print()

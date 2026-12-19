@@ -12,3 +12,8 @@ requests==2.32.3
 
 # Development / tests (kept here to use one installation command).
 pytest==9.1.1
+
+# Ekstraksi master SINTA dari PDF SK (src/sinta_master: ekstraksi.py, ocr.py).
+# Versi persis yang terpasang di lingkungan Python 3.13 laptop ini.
+numpy==2.5.5
+pymupdf==2.3

@@ -538,6 +538,11 @@ RAW_SCHOLAR_PUBLICATION = sa.Table(
     sa.Column("detail_cited_by", pg.JSONB(none_as_null=True)),
     sa.Column("detail_related_articles", pg.JSONB(none_as_null=True)),
     sa.Column("detail_all_versions", pg.JSONB(none_as_null=True)),
+    # Sitasi per tahun dari halaman detail SerpApi (sql/ddl/24). Sengaja
+    # TIDAK masuk KOLOM_RAW_PUBLICATION: kolom ini hanya disertakan di
+    # INSERT bila baris membawa nilainya (KOLOM_RAW_OPSIONAL), sehingga
+    # INSERT baris Playwright tetap sama dan tidak bergantung migrasi 24.
+    sa.Column("detail_citations_by_year", pg.JSONB(none_as_null=True)),
     # ---- Field bibliografi profil (ekstraksi parser profil P2 dari
     # teks venue/extra halaman daftar; TERPISAH dari detail_* yang
     # datang dari halaman detail) ----
@@ -1547,6 +1552,14 @@ SUMBER_KOLOM_RAW_PUBLICATION = {
     "profile_issue": "issue",
     "profile_pages": "pages",
 }
+# Kolom RAW tambahan yang ditulis HANYA bila nilai baris bukan None
+# (kolom tidak disebut di INSERT bila kosong -> NULL dari default
+# kolom). Dengan begitu INSERT dari sumber yang tidak punya bidang ini
+# (scraper Playwright) tidak berubah dan tetap jalan di database yang
+# belum menerapkan migrasinya. Kolom -> berkas migrasi yang membuatnya.
+KOLOM_RAW_OPSIONAL = {
+    "detail_citations_by_year": "sql/ddl/24_add_raw_scholar_citations_by_year.sql",
+}
 # Kolom data baris staging.stg_publications. Dua kolom terakhir
 # (authors, author_source) ditulis eksplisit, bukan dari baris.
 KOLOM_STG_PUBLICATION = (
@@ -1676,6 +1689,10 @@ def _stmt_sisip_raw_scholar_publication(result_id, urutan, scholar_id, baris):
     # Status dihitung ulang dari baris; jangan pernah memakai key
     # "status" dari scraper.
     nilai["status"] = _status_kelengkapan_metadata(baris)
+    # Kolom opsional (mis. sitasi per tahun SerpApi): hanya bila ada.
+    for kolom in KOLOM_RAW_OPSIONAL:
+        if baris.get(kolom) is not None:
+            nilai[kolom] = baris[kolom]
     stmt = pg.insert(RAW_SCHOLAR_PUBLICATION).values(
         result_id=result_id,
         urutan=urutan,
@@ -3715,6 +3732,29 @@ POLA_PESAN_PEMBATASAN = ("%HTTP 429%", "%captcha%", "%sorry-page%",
                          "%HTTP 403%", pola_like_sinyal_pembatasan())
 STATUS_PEMBATASAN = ("RATE_LIMITED", "BLOCKED")
 
+#: `source` envelope run SerpApi (sama dengan
+#: src/ingestion/ambil_scholar_serpapi.SUMBER). Run ini memakai API
+#: pihak ketiga, bukan alamat asal scraper, jadi galatnya (termasuk
+#: teks "HTTP 429" dari SerpApi) TIDAK boleh memicu cooldown scraper
+#: Google; sebaliknya, cooldown Google tidak diperiksa untuk SerpApi
+#: (lihat run_pipeline.periksa_sebelum_scrape).
+SUMBER_SERPAPI = "serpapi"
+
+# SQL run pembatasan terakhir. Run berenvelope source 'serpapi'
+# dikecualikan; run tanpa source (run lama) tetap dihitung, sehingga
+# perilaku untuk run scraper Google tidak berubah. {tabel} diganti
+# nama tabel asli (tes logika SQL memakai CTE sintetis bernama lain).
+_SQL_PEMBATASAN_TERAKHIR = (
+    "SELECT result_id, scholar_id, status, scraped_at, "
+    "       raw_envelope->>'error_message' AS error_message "
+    "FROM {tabel} "
+    "WHERE (status IN :status "
+    "       OR raw_envelope->>'error_message' ILIKE ANY (:pola)) "
+    "  AND coalesce(raw_envelope->>'source', '') <> :sumber_serpapi "
+    "ORDER BY scraped_at DESC NULLS LAST, result_id DESC "
+    "LIMIT 1"
+)
+
 
 def cek_koneksi_db(url=None) -> None:
     """Pastikan database target bisa dihubungi (SELECT 1).
@@ -3741,23 +3781,40 @@ def run_pembatasan_terakhir(url=None):
     error_message} atau None bila tidak ada. `scraped_at` adalah UTC
     tanpa zona waktu (lihat _utc_naif). Melempar exception bila DB
     tidak bisa dibaca. Hanya SELECT.
+
+    Run SerpApi (envelope source 'serpapi') TIDAK dihitung: galat API
+    pihak ketiga bukan pembatasan alamat asal scraper Google.
     """
-    sql = sa.text(
-        "SELECT result_id, scholar_id, status, scraped_at, "
-        "       raw_envelope->>'error_message' AS error_message "
-        "FROM raw.scholar_scrape_result "
-        "WHERE status IN :status "
-        "   OR raw_envelope->>'error_message' ILIKE ANY (:pola) "
-        "ORDER BY scraped_at DESC NULLS LAST, result_id DESC "
-        "LIMIT 1"
-    ).bindparams(sa.bindparam("status", expanding=True))
+    sql = sa.text(_SQL_PEMBATASAN_TERAKHIR.format(
+        tabel="raw.scholar_scrape_result"
+    )).bindparams(sa.bindparam("status", expanding=True))
 
     conn = connect(url=url)
     try:
         baris = conn.execute(sql, {
             "status": list(STATUS_PEMBATASAN),
             "pola": list(POLA_PESAN_PEMBATASAN),
+            "sumber_serpapi": SUMBER_SERPAPI,
         }).mappings().first()
     finally:
         conn.close()
     return dict(baris) if baris is not None else None
+
+
+def kolom_raw_opsional_hilang(url=None) -> list:
+    """Kolom KOLOM_RAW_OPSIONAL yang BELUM ada di raw.scholar_publication
+    (migrasinya belum diterapkan). Dipakai sebelum run detail SerpApi:
+    tanpa kolom itu, INSERT baris detail gagal SETELAH kuota terpakai.
+    Hanya SELECT ke information_schema. Nilai balik: daftar nama kolom
+    (kosong = siap)."""
+    sql = sa.text(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema = 'raw' AND table_name = 'scholar_publication' "
+        "  AND column_name IN :kolom"
+    ).bindparams(sa.bindparam("kolom", expanding=True))
+    conn = connect(url=url)
+    try:
+        ada = {r[0] for r in conn.execute(sql, {"kolom": list(KOLOM_RAW_OPSIONAL)})}
+    finally:
+        conn.close()
+    return [k for k in KOLOM_RAW_OPSIONAL if k not in ada]
