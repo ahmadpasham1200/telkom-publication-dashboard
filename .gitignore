@@ -13,10 +13,13 @@ venv/
 # Jupyter
 .ipynb_checkpoints/
 
-# Data (hasil scraping mentah jangan masuk repo)
-data/
+# Data: folder data/ ikut repo (keputusan pengguna); hanya berkas sementara yang diabaikan
+~$*
+.run_batch.lock
 *.json
 !docs/**/*.json
+!data/**/*.json
+!data/**/*.jsonl
 
 # Data dosen (roster internal: Excel + file sementara Excel + artefak batch)
 data dosen/

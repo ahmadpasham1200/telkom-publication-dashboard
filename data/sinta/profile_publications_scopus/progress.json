@@ -1,0 +1,16 @@
+{
+  "profile_id": "1093",
+  "view": "scopus",
+  "base_url": "https://sinta.kemdiktisaintek.go.id/affiliations/profile/1093/",
+  "html_dir": "F:\\codingan\\sem 7\\magang\\project\\telkom-publication-dashboard\\data\\sinta\\profile_publications_scopus\\html",
+  "total_pages": 1595,
+  "delay_seconds": 60.0,
+  "status": "stopped",
+  "started_at": "2026-11-23T18:02:32+00:00",
+  "updated_at": "2026-11-23T18:02:35+00:00",
+  "last_archived_page": null,
+  "archived_count": 0,
+  "first_missing_page": 1,
+  "saved_this_session": 0,
+  "stop_reason": "halaman 1: informasi pagination 'Page X of Y' tidak ditemukan"
+}

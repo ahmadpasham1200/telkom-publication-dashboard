@@ -1,0 +1,20 @@
+2026-11-24 00:57:22,029 INFO ======================================================================
+2026-11-24 00:57:22,030 INFO Arsip HTML publikasi Scopus SINTA (afiliasi 1093)
+2026-11-24 00:57:22,030 INFO Output HTML : F:\codingan\sem 7\magang\project\telkom-publication-dashboard\data\sinta\profile_publications_scopus\html
+2026-11-24 00:57:22,031 INFO Progres     : F:\codingan\sem 7\magang\project\telkom-publication-dashboard\data\sinta\profile_publications_scopus\progress.json
+2026-11-24 00:57:22,031 INFO Log         : F:\codingan\sem 7\magang\project\telkom-publication-dashboard\data\sinta\profile_publications_scopus\archive.log
+2026-11-24 00:57:22,031 INFO Target      : 1595 halaman, jeda 60 detik
+2026-11-24 00:57:22,031 INFO Tersimpan   : 0/1595 halaman; mulai dari halaman 1
+2026-11-24 00:57:22,074 INFO ======================================================================
+2026-11-24 00:57:25,435 INFO Mengambil halaman 1/1595: https://sinta.kemdiktisaintek.go.id/affiliations/profile/1093/?page=1&view=scopus
+2026-11-24 00:57:29,693 ERROR BERHENTI: halaman 1: informasi pagination 'Page X of Y' tidak ditemukan
+2026-11-24 01:02:32,292 INFO ======================================================================
+2026-11-24 01:02:32,292 INFO Arsip HTML publikasi Scopus SINTA (afiliasi 1093)
+2026-11-24 01:02:32,292 INFO Output HTML : F:\codingan\sem 7\magang\project\telkom-publication-dashboard\data\sinta\profile_publications_scopus\html
+2026-11-24 01:02:32,293 INFO Progres     : F:\codingan\sem 7\magang\project\telkom-publication-dashboard\data\sinta\profile_publications_scopus\progress.json
+2026-11-24 01:02:32,293 INFO Log         : F:\codingan\sem 7\magang\project\telkom-publication-dashboard\data\sinta\profile_publications_scopus\archive.log
+2026-11-24 01:02:32,293 INFO Target      : 1595 halaman, jeda 60 detik
+2026-11-24 01:02:32,294 INFO Tersimpan   : 0/1595 halaman; mulai dari halaman 1
+2026-11-24 01:02:32,294 INFO ======================================================================
+2026-11-24 01:02:33,363 INFO Mengambil halaman 1/1595: https://sinta.kemdiktisaintek.go.id/affiliations/profile/1093/?page=1&view=scopus
+2026-11-24 01:02:35,028 ERROR BERHENTI: halaman 1: informasi pagination 'Page X of Y' tidak ditemukan
