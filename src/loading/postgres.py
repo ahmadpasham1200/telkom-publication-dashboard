@@ -214,6 +214,8 @@ __all__ = [
     "load_core_rows",
     "load_scholar_run",
     "baca_judul_tersimpan",
+    "daftar_run_core_dari_raw",
+    "muat_core_dari_raw",
     "ids_riwayat_lengkap",
 ]
 
@@ -3357,6 +3359,36 @@ def load_scholar_run(envelope, scholar_id, conn=None, raw_conn=None,
         return statistik
 
     # ---------- TAHAP 2: CORE, hanya kalau ada data ----------
+    statistik = _muat_core_dari_envelope(
+        envelope, raw_result_id, conn=conn,
+        baris_referensi=baris_referensi, url=url)
+    # Gabung ADDITIF ketujuh kunci statistik author (P58). Kunci ini
+    # tidak pernah tumpang tindih dengan kunci yang dikembalikan
+    # tahap core (maupun raw_result_id), jadi kunci lama tetap utuh.
+    statistik.update(statistik_author)
+    return statistik
+
+
+def _muat_core_dari_envelope(envelope, raw_result_id, conn=None,
+                             baris_referensi=None, url=None):
+    """Tahap CORE satu run envelope (bagian kedua load_scholar_run).
+
+    Dipisah dari load_scholar_run supaya bisa dipakai ulang oleh
+    muat_core_dari_raw (Tahap B) TANPA menyalin logika dan TANPA
+    menulis RAW. Perilaku persis sama dengan sebelumnya:
+      - `data` None -> STATUS_SKIPPED (koneksi core tidak dibuka);
+      - status scraper fatal (STATUS_SCRAPER_FATAL, mis. RATE_LIMITED
+        berdata parsial) -> status asli, core tidak disentuh;
+      - selain itu to_core_rows + load_core_rows dalam satu transaksi,
+        dengan `profil` staging bila `raw_result_id` ada (staging
+        ber-result_id itulah penanda "run sudah dimuat" Tahap B).
+    Statistik author (P58) TIDAK digabung di sini; itu urusan
+    load_scholar_run.
+    """
+    envelope = envelope or {}
+    data = envelope.get("data")
+    run_id = envelope.get("run_id")
+    opsi_url = {"url": url} if url is not None else {}
     if data is None:
         statistik = _stats_kosong()
         statistik["run_id"] = run_id
@@ -3377,7 +3409,6 @@ def load_scholar_run(envelope, scholar_id, conn=None, raw_conn=None,
         # Run fatal = nol record author; ketujuh kunci tetap hadir
         # (additif, tanpa menimpa kunci lama) supaya pemanggil tidak
         # pernah menemui jalur tanpa kunci statistik author.
-        statistik.update(statistik_author)
         return statistik
 
     # Run fatal yang tetap membawa data. Satu-satunya status yang
@@ -3406,7 +3437,6 @@ def load_scholar_run(envelope, scholar_id, conn=None, raw_conn=None,
                 else "(tidak ada)",
             )
         )
-        statistik.update(statistik_author)
         return statistik
 
     core = to_core_rows(data, retrieved_at=envelope.get("finished_at"))
@@ -3427,11 +3457,6 @@ def load_scholar_run(envelope, scholar_id, conn=None, raw_conn=None,
     statistik = load_core_rows(core, conn=conn, run_id=run_id, profil=profil,
                                baris_referensi=baris_referensi, **opsi_url)
     statistik["raw_result_id"] = raw_result_id
-    # Gabung ADDITIF ketujuh kunci statistik author (P58). Kunci ini
-    # tidak pernah tumpang tindih dengan kunci yang dikembalikan
-    # load_core_rows (maupun raw_result_id di atas), jadi kunci lama
-    # tetap utuh.
-    statistik.update(statistik_author)
     return statistik
 
 
@@ -3445,23 +3470,48 @@ def load_scholar_run(envelope, scholar_id, conn=None, raw_conn=None,
 # melewatinya, dan mencari dosen yang riwayat scraping-nya sudah
 # pernah lengkap. Keduanya TIDAK PERNAH menulis ke database.
 
-def baca_judul_tersimpan(scholar_id, url=None) -> list:
-    """Judul publikasi yang sudah tersimpan di RAW untuk satu scholar_id.
+#: Status run yang barisnya boleh dihitung "sudah tersimpan" (dan
+#: yang dimuat ke core). Run fatal (RATE_LIMITED, BLOCKED, ...) tidak
+#: pernah dimuat ke core, jadi judulnya tidak boleh dianggap tersimpan.
+STATUS_RUN_TERSIMPAN = ("SUCCESS", "PARTIAL_SUCCESS")
 
-    Mengumpulkan judul dari SEMUA run RAW milik scholar_id itu
-    (tabel append-only, union lintas run). Hanya membaca; tidak
-    pernah menulis/mengubah RAW. Melempar exception bila DB tidak
-    bisa diakses - pemanggil yang memutuskan fallback.
+# SQL judul tersimpan (dipakai juga tes logika SQL dengan CTE sintetis).
+_SQL_JUDUL_TERSIMPAN = (
+    "SELECT DISTINCT r.elem->>'title' AS judul "
+    "FROM raw.scholar_scrape_result s "
+    "CROSS JOIN LATERAL jsonb_array_elements("
+    "    CASE WHEN jsonb_typeof(s.raw_envelope->'data'->'rows') = 'array' "
+    "         THEN s.raw_envelope->'data'->'rows' ELSE '[]'::jsonb END"
+    ") AS r(elem) "
+    "WHERE s.scholar_id = :sid "
+    "  AND s.status IN ('SUCCESS', 'PARTIAL_SUCCESS') "
+    "  AND coalesce(btrim(r.elem->>'detail_title'), '') <> ''"
+)
+
+
+def baca_judul_tersimpan(scholar_id, url=None) -> list:
+    """Judul publikasi yang dianggap SUDAH tersimpan untuk satu scholar_id.
+
+    Dipakai jalur incremental run_batch: judul di sini tidak diambil
+    detailnya lagi. Sebuah judul dihitung tersimpan hanya bila, di
+    minimal satu run berstatus SUCCESS atau PARTIAL_SUCCESS, barisnya
+    punya `detail_title` tidak kosong (keputusan Tahap B, 1b). Akibatnya:
+      - judul yang detailnya gagal/belum diambil (parsial, 429 di fase
+        detail, --tanpa-detail) dicoba lagi pada run berikutnya;
+      - judul dari run fatal (RATE_LIMITED, BLOCKED, ...) tidak dihitung,
+        karena run fatal tidak pernah dimuat ke core.
+    Konsekuensi yang disadari: publikasi yang halaman detailnya selalu
+    gagal (mis. 404 permanen atau tanpa detail_url) dicoba lagi di
+    setiap run incremental.
+
+    Mengumpulkan dari SEMUA run (union lintas run). Hanya membaca;
+    melempar exception bila DB tidak bisa diakses - pemanggil yang
+    memutuskan fallback.
 
     Nilai balik: list judul APA ADANYA (belum dinormalisasi; urutan
     mengikuti hasil query). Judul None/kosong disaring di Python.
     """
-    sql = sa.text(
-        "SELECT DISTINCT jsonb_array_elements(raw_envelope->'data'->'rows')"
-        "       ->>'title' AS judul "
-        "FROM raw.scholar_scrape_result "
-        "WHERE scholar_id = :sid"
-    )
+    sql = sa.text(_SQL_JUDUL_TERSIMPAN)
     conn = connect(url=url)
     try:
         judul_mentah = [row[0] for row in conn.execute(sql, {"sid": scholar_id})]
@@ -3469,6 +3519,153 @@ def baca_judul_tersimpan(scholar_id, url=None) -> list:
         conn.close()
     return [j for j in judul_mentah
             if j is not None and str(j).strip() != ""]
+
+
+# ============================================================
+# TAHAP B: MEMUAT CORE DARI RAW YANG SUDAH ADA (tanpa Google)
+# ============================================================
+#
+# Batch default RAW-only, dan dosen "Sudah" hanya menghasilkan run
+# incremental, sehingga publikasi lama tidak pernah sampai ke core.
+# Dua fungsi di bawah memuat core dari envelope RAW yang SUDAH
+# tersimpan, memakai tahap core yang sama dengan load_scholar_run
+# (_muat_core_dari_envelope). RAW TIDAK PERNAH ditulis.
+#
+# Idempotensi: authors/publications memakai UPSERT, tetapi tabel
+# metrics hanya INSERT (tanpa kunci natural). Karena itu satuannya
+# RUN: run yang sudah punya baris staging (stg_authors atau
+# stg_publications) dengan result_id-nya dianggap SUDAH DIMUAT dan
+# dilewati. Staging ditulis dalam transaksi core yang sama, jadi
+# penanda ini atomik dengan core.
+
+#: Hasil muat_core_dari_raw selain status load_core_rows.
+STATUS_SUDAH_DIMUAT = "SUDAH_DIMUAT"
+STATUS_DITOLAK_STATUS = "DITOLAK_STATUS"
+
+# Klasifikasi run untuk rencana pemuatan (daftar_run_core_dari_raw).
+KELAS_AKAN_DIMUAT = "akan_dimuat"
+KELAS_SUDAH_DIMUAT = "sudah_dimuat"
+KELAS_TERTINGGAL = "tertinggal"  # lebih tua dari run yang sudah dimuat
+KELAS_FATAL = "ditolak_status"  # status selain SUCCESS/PARTIAL_SUCCESS
+KELAS_TANPA_DATA = "tanpa_data"  # SUCCESS/PARTIAL tetapi data None
+
+_SQL_DAFTAR_RUN_CORE = (
+    "SELECT s.result_id, s.scholar_id, s.status, "
+    "  jsonb_typeof(s.raw_envelope->'data') = 'object' AS ada_data, "
+    "  CASE WHEN jsonb_typeof(s.raw_envelope->'data'->'rows') = 'array' "
+    "       THEN jsonb_array_length(s.raw_envelope->'data'->'rows') "
+    "       ELSE 0 END AS n_baris, "
+    "  (EXISTS (SELECT 1 FROM staging.stg_authors a "
+    "           WHERE a.result_id = s.result_id) "
+    "   OR EXISTS (SELECT 1 FROM staging.stg_publications p "
+    "              WHERE p.result_id = s.result_id)) AS sudah_dimuat "
+    "FROM raw.scholar_scrape_result s "
+    "{filter} "
+    "ORDER BY s.scholar_id, s.scraped_at, s.result_id"
+)
+
+
+def daftar_run_core_dari_raw(scholar_id=None, url=None, conn=None) -> list:
+    """Rencana pemuatan core dari RAW (SELECT saja, tidak menulis).
+
+    Kembalikan list dict per run, urut per scholar_id lalu waktu
+    (scraped_at, result_id): result_id, scholar_id, status, n_baris,
+    sudah_dimuat, kelas. Kelas:
+      - akan_dimuat   : SUCCESS/PARTIAL_SUCCESS dengan data, belum
+                        dimuat, dan TIDAK lebih tua dari run dosen itu
+                        yang sudah dimuat;
+      - sudah_dimuat  : punya penanda staging (dilewati);
+      - tertinggal    : memenuhi tetapi lebih tua dari run dosen itu
+                        yang sudah dimuat. TIDAK dimuat otomatis: UPSERT
+                        publikasi memakai "nilai non-NULL terakhir
+                        menang" dan kebijakan 3j menulis ulang tautan
+                        penulis, jadi memuatnya sekarang akan menimpa
+                        data run yang lebih baru (butuh keputusan);
+      - ditolak_status: status fatal/lain (sama dengan load_scholar_run,
+                        run fatal tidak pernah masuk core);
+      - tanpa_data    : SUCCESS/PARTIAL_SUCCESS tanpa `data`.
+    """
+    filter_ = "WHERE s.scholar_id = :sid" if scholar_id is not None else ""
+    sql = sa.text(_SQL_DAFTAR_RUN_CORE.format(filter=filter_))
+    params = {"sid": scholar_id} if scholar_id is not None else {}
+    milik = conn is None
+    if milik:
+        conn = connect(url=url)
+    try:
+        baris = [dict(r._mapping) for r in conn.execute(sql, params)]
+    finally:
+        if milik:
+            conn.close()
+
+    # Posisi run terbaru yang sudah dimuat, per scholar_id.
+    terbaru_dimuat = {}
+    for i, r in enumerate(baris):
+        if r["sudah_dimuat"]:
+            terbaru_dimuat[r["scholar_id"]] = i
+    for i, r in enumerate(baris):
+        if r["status"] not in STATUS_RUN_TERSIMPAN:
+            r["kelas"] = KELAS_FATAL
+        elif not r["ada_data"]:
+            r["kelas"] = KELAS_TANPA_DATA
+        elif r["sudah_dimuat"]:
+            r["kelas"] = KELAS_SUDAH_DIMUAT
+        elif i < terbaru_dimuat.get(r["scholar_id"], -1):
+            r["kelas"] = KELAS_TERTINGGAL
+        else:
+            r["kelas"] = KELAS_AKAN_DIMUAT
+    return baris
+
+
+def muat_core_dari_raw(result_id, conn=None, baris_referensi=None, url=None):
+    """Muat SATU run RAW yang sudah tersimpan ke staging + core.
+
+    Membaca envelope dari raw.scholar_scrape_result (SELECT), lalu
+    memanggil _muat_core_dari_envelope - tahap core yang sama persis
+    dengan load_scholar_run (penolakan run fatal, to_core_rows,
+    profil staging, load_core_rows dengan kebijakan 3j). RAW TIDAK
+    PERNAH ditulis.
+
+    - Run berstatus selain SUCCESS/PARTIAL_SUCCESS -> statistik
+      berstatus DITOLAK_STATUS, core tidak disentuh.
+    - Run yang sudah punya penanda staging -> SUDAH_DIMUAT, core tidak
+      disentuh (metrics tidak ganda walau dipanggil berulang).
+    - Selain itu: satu transaksi core (load_core_rows). LoaderError
+      diteruskan ke pemanggil; core run itu di-rollback.
+
+    `conn` adalah koneksi CORE (opsional); pembacaan envelope memakai
+    koneksi baca sendiri. Melempar LoaderError bila result_id tidak ada.
+    """
+    sql = sa.text(
+        "SELECT s.status, s.raw_envelope, "
+        "  (EXISTS (SELECT 1 FROM staging.stg_authors a "
+        "           WHERE a.result_id = s.result_id) "
+        "   OR EXISTS (SELECT 1 FROM staging.stg_publications p "
+        "              WHERE p.result_id = s.result_id)) AS sudah_dimuat "
+        "FROM raw.scholar_scrape_result s WHERE s.result_id = :rid"
+    )
+    baca = connect(url=url)
+    try:
+        hasil = baca.execute(sql, {"rid": result_id}).first()
+    finally:
+        baca.close()
+    if hasil is None:
+        raise LoaderError("result_id {} tidak ada di raw.scholar_scrape_result"
+                          .format(result_id))
+    status, envelope, sudah_dimuat = hasil
+    statistik = _stats_kosong()
+    statistik["raw_result_id"] = result_id
+    statistik["run_id"] = (envelope or {}).get("run_id")
+    if status not in STATUS_RUN_TERSIMPAN:
+        statistik["status"] = STATUS_DITOLAK_STATUS
+        statistik["reason"] = ("Status run {} tidak dimuat ke core (hanya "
+                               "SUCCESS/PARTIAL_SUCCESS).".format(status))
+        return statistik
+    if sudah_dimuat:
+        statistik["status"] = STATUS_SUDAH_DIMUAT
+        statistik["reason"] = "Run sudah punya staging; dilewati."
+        return statistik
+    return _muat_core_dari_envelope(envelope, result_id, conn=conn,
+                                    baris_referensi=baris_referensi, url=url)
 
 
 def ids_riwayat_lengkap(scholar_ids, url=None) -> set:

@@ -2265,3 +2265,55 @@ def test_batch_tanpa_detail_sudah_di_luar_kandidat_tidak_ditolak(
 
     assert rc == 0
     assert [_nilai(a, "--id") for a in panggilan] == ["ID_A"]
+
+
+# ============================================================
+# Paritas opsi CLI batch: tabel opsi README/panduan == parse_args
+# ============================================================
+
+def _parser_batch(monkeypatch):
+    """Tangkap ArgumentParser yang dibangun run_batch.parse_args."""
+    import argparse
+    tertangkap = {}
+
+    def tangkap(self, *a, **kw):
+        tertangkap["p"] = self
+        raise SystemExit(0)
+
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", tangkap)
+    with pytest.raises(SystemExit):
+        run_batch.parse_args([])
+    monkeypatch.undo()
+    return tertangkap["p"]
+
+
+def _opsi_tabel(path, judul):
+    import re
+    teks = (Path(__file__).resolve().parents[1] / path).read_text(
+        encoding="utf-8").replace("\r\n", "\n")
+    awal = teks.index(judul)
+    blok = teks[awal:teks.index("\n\n", awal)]
+    return set(re.findall(r"`(-{1,2}[a-z][a-z0-9-]*)`", blok))
+
+
+_CONTOH_NILAI = {"--maks-dosen": "2", "--mulai": "1", "--jeda": "1",
+                 "--cooldown-jam": "1", "--batch": "1", "--tampil": "0"}
+
+
+@pytest.mark.parametrize("path,judul", [
+    ("README.md", "| Argumen batch"),
+    ("docs/guides/panduan-scraping-google-scholar.md", "| Opsi batch"),
+])
+def test_opsi_terdokumentasi_sama_dengan_parse_args(monkeypatch, path, judul):
+    parser = _parser_batch(monkeypatch)
+    kode = {s for a in parser._actions for s in a.option_strings}
+    dok = _opsi_tabel(path, judul)
+    assert dok - kode == set(), "opsi di dokumen tetapi tidak di kode"
+    assert kode - dok == set(), "opsi di kode tetapi tidak di dokumen"
+
+    aksi = {s: a for a in parser._actions for s in a.option_strings}
+    for opsi in sorted(dok - {"-h", "--help"}):
+        argv = [opsi]
+        if aksi[opsi].nargs != 0:
+            argv.append(_CONTOH_NILAI.get(opsi, "x"))
+        run_batch.parse_args(argv)  # tidak boleh SystemExit

@@ -190,7 +190,7 @@ Batch memanggil runner satu profil secara berurutan, bukan paralel. File `--file
 
 ```sh
 python src/pipeline/run_batch.py --file "data/dosen/Data dosen.xlsx" --lanjut --jeda 15 --batch 5 --tampil 0
-python src/pipeline/run_batch.py --file "data/dosen/Data dosen.xlsx" --lanjut --mulai 10 --maks-dosen 20
+python src/pipeline/run_batch.py --file "data/dosen/Data dosen.xlsx" --lanjut --mulai 10 --maks-dosen 20 --progress "data/dosen/progress_batch.csv"
 python src/pipeline/run_batch.py --sinkron-status --dry-run
 ```
 
@@ -250,6 +250,36 @@ python src/pipeline/run_batch.py --sinkron-status             # tulis status saj
 `--dry-run` (hanya bersama `--sinkron-status`) mencetak jumlah Belum menjadi Sudah, Sudah menjadi Belum, baris tanpa `scholar_id`, baris ganda, serta berapa dosen "Sudah" karena mode tercatat dan berapa karena disimpulkan dari baris; tanpa kunci, backup, maupun progres. `--tanpa-sinkron` menjalankan batch tanpa sinkronisasi awal.
 
 Batch berhenti penuh bila satu dosen kena HTTP 429 (exit anak 3) atau run terakhirnya `BLOCKED`; record dosen itu ditulis, sisa antrean tidak diproses maupun dicatat, dan jumlahnya dilaporkan (lanjutkan dengan `--lanjut`). `--maks-dosen N` membatasi jumlah dosen yang diproses (default tanpa batas).
+
+### 6.4 Judul tersimpan pada jalur incremental
+
+Pada jalur incremental, sebuah judul dianggap **sudah tersimpan** (tidak diambil detailnya lagi) hanya bila di minimal satu run `SUCCESS` atau `PARTIAL_SUCCESS` barisnya punya `detail_title` tidak kosong. Judul yang detailnya gagal atau belum diambil (parsial, 429/blokir di fase detail, `--tanpa-detail`) dan judul dari run fatal dicoba lagi pada run berikutnya. Konsekuensinya, publikasi yang halaman detailnya selalu gagal (mis. 404 permanen atau tanpa `detail_url`) diminta lagi di setiap run incremental.
+
+### 6.5 Memuat core dari RAW (tanpa Google)
+
+Batch default RAW-only, dan dosen "Sudah" hanya menghasilkan run incremental (publikasi baru saja), sehingga publikasi lama tidak masuk core lewat batch. `src/pipeline/muat_core_dari_raw.py` memuat staging/core dari envelope RAW yang **sudah tersimpan**, tanpa Google, tanpa browser, tanpa menulis RAW, dan tanpa menulis roster. Tahap core-nya sama dengan `load_scholar_run` (kebijakan 3j apa adanya).
+
+```sh
+python src/pipeline/muat_core_dari_raw.py --dry-run   # hanya jumlah, SELECT saja
+python src/pipeline/muat_core_dari_raw.py
+```
+
+| Opsi | Perilaku |
+|---|---|
+| `--dry-run` | Hanya mencetak jumlah run: akan dimuat, sudah dimuat, tertinggal, ditolak, tanpa data |
+| `--url` | Target database tunggal; banner tanpa user/sandi |
+| `--id` | Batasi ke satu scholar_id |
+| `--maks-run` | Muat paling banyak N run (N >= 1) dalam urutan waktu |
+| `--file` | Roster referensi (dibaca saja), default `data/dosen/Data dosen.xlsx`; tidak ada = berhenti, exit 2 |
+| `--tanpa-referensi` | Eksplisit dan berbahaya: muat tanpa roster; program_study pemilik NULL dan semua author belum terverifikasi |
+
+- Hanya run `SUCCESS` dan `PARTIAL_SUCCESS` yang punya `data`; run fatal (`RATE_LIMITED`, `BLOCKED`, ...) tidak pernah masuk core.
+- Urutan waktu per dosen. Run yang sudah punya baris staging dengan `result_id`-nya dilewati, sehingga menjalankan ulang tidak menggandakan metrics (idempoten).
+- Run yang **lebih tua** dari run dosen itu yang sudah dimuat ("tertinggal") tidak dimuat otomatis, karena memuatnya sekarang akan menimpa data run yang lebih baru (UPSERT "nilai non-NULL terakhir menang" dan penulisan ulang daftar penulis 3j). Jumlahnya dilaporkan; penanganannya menunggu keputusan.
+- Satu run gagal (mis. nama pemilik kosong): run itu di-rollback, sisa run dosen yang sama dilewati, dosen lain tetap diproses.
+- Exit code: 0 selesai, 1 ada run gagal dimuat, 2 argumen/roster, 5 database tidak siap, 130 dihentikan pengguna.
+
+Jalankan sesudah batch RAW-only. Untuk pemulihan data lama dari dump, lihat `../rencana_tahap_b.md` (belum dilakukan).
 
 ## 7. Alur internal aktual dan diagram
 

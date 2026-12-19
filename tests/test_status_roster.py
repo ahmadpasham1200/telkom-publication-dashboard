@@ -851,6 +851,20 @@ def test_baca_judul_tersimpan_sql_dan_filter(tmp_path, monkeypatch):
     assert "jsonb_array_elements" in sql
     assert "scholar_id = :sid" in sql
     assert params == {"sid": "ID_A"}
+    # 1b: hanya run SUCCESS/PARTIAL_SUCCESS dan baris ber-detail_title.
+    assert "status IN ('SUCCESS', 'PARTIAL_SUCCESS')" in sql
+    assert "detail_title" in sql and "btrim" in sql
+    for terlarang in ("INSERT", "UPDATE", "DELETE"):
+        assert terlarang not in sql.upper()
+
+
+def test_status_run_tersimpan_sama_dengan_sql():
+    """Konstanta status dan SQL tidak boleh menyimpang."""
+    assert pg.STATUS_RUN_TERSIMPAN == ("SUCCESS", "PARTIAL_SUCCESS")
+    for s in pg.STATUS_RUN_TERSIMPAN:
+        assert "'{}'".format(s) in pg._SQL_JUDUL_TERSIMPAN
+    for fatal in ("RATE_LIMITED", "BLOCKED", "TIMEOUT"):
+        assert fatal not in pg._SQL_JUDUL_TERSIMPAN
 
 
 def test_ids_riwayat_lengkap_sql_dan_hasil(tmp_path, monkeypatch):
