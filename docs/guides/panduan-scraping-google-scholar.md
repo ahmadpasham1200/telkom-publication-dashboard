@@ -271,16 +271,20 @@ python src/pipeline/muat_core_dari_raw.py
 
 | Opsi | Perilaku |
 |---|---|
-| `--dry-run` | Hanya mencetak jumlah run: akan dimuat, sudah dimuat, tertinggal, ditolak, tanpa data |
+| `--dry-run` | SELECT saja: jumlah run (akan dimuat, sudah dimuat, digantikan, tertinggal, ditolak, tanpa data), lalu simulasi run yang akan dimuat: publikasi, kembar dilebur, pemilik cocok ketat/longgar, publikasi tanpa pemilik, dan peringatan. Roster dibaca bila ada |
 | `--url` | Target database tunggal; banner tanpa user/sandi |
 | `--id` | Batasi ke satu scholar_id |
 | `--maks-run` | Muat paling banyak N run (N >= 1) dalam urutan waktu |
+| `--result-id` | Pintu darurat: muat SATU run tertentu, juga yang digantikan/tertinggal (dengan peringatan). Run fatal, tanpa data, atau sudah dimuat tetap tidak dimuat. Tidak bersama `--id`/`--maks-run` |
 | `--file` | Roster referensi (dibaca saja), default `data/dosen/Data dosen.xlsx`; tidak ada = berhenti, exit 2 |
 | `--tanpa-referensi` | Eksplisit dan berbahaya: muat tanpa roster; program_study pemilik NULL dan semua author belum terverifikasi |
 
 - Hanya run `SUCCESS` dan `PARTIAL_SUCCESS` yang punya `data`; run fatal (`RATE_LIMITED`, `BLOCKED`, ...) tidak pernah masuk core.
 - Urutan waktu per dosen. Run yang sudah punya baris staging dengan `result_id`-nya dilewati, sehingga menjalankan ulang tidak menggandakan metrics (idempoten).
 - Run yang **lebih tua** dari run dosen itu yang sudah dimuat ("tertinggal") tidak dimuat otomatis, karena memuatnya sekarang akan menimpa data run yang lebih baru (UPSERT "nilai non-NULL terakhir menang" dan penulisan ulang daftar penulis 3j). Jumlahnya dilaporkan; penanganannya menunggu keputusan.
+- Run yang punya run **penuh** lebih baru dari dosen yang sama (`SUCCESS`, `records_failed` 0, mode `penuh`/`serpapi_penuh`) "digantikan" dan tidak dimuat, karena run penuh itu sudah memuat semua publikasi. Run incremental, lanjutan, atau daftar-saja tidak pernah menggantikan. Dihitung saat pemuatan, tanpa kolom baru.
+- Kembar dalam satu run (judul dan `publication_year` sama, kunci core tidak berubah) dilebur ke satu wakil: sitasi detail terbanyak, seri = urutan pertama. Entri lain dibuang seluruhnya supaya nilainya tidak bercampur; jumlahnya dilaporkan sebagai peringatan.
+- Pemilik profil yang ditulis halaman detail tanpa nama tengah (aturan A: satu inisial + nama belakang; aturan B: kata awal lengkap + nama belakang) ditautkan ke pemilik hanya bila aturan ketat tidak menemukan pemilik, kandidat tepat satu, tidak ada penulis lain bernama belakang sama, kandidat tidak cocok dengan dosen lain di roster, dan (aturan A) penulis paling banyak 15. Di RAW statusnya `cocok_longgar`; tanpa roster aturan ini tidak aktif.
 - Satu run gagal (mis. nama pemilik kosong): run itu di-rollback, sisa run dosen yang sama dilewati, dosen lain tetap diproses.
 - Exit code: 0 selesai, 1 ada run gagal dimuat, 2 argumen/roster, 5 database tidak siap, 130 dihentikan pengguna.
 

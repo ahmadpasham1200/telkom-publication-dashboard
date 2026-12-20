@@ -20,6 +20,13 @@ Aturan
 - Idempoten per run: run yang sudah punya staging dengan result_id-nya
   dilewati, jadi tabel metrics tidak pernah ganda. Menjalankan dua kali
   menghasilkan hitungan yang sama.
+- Run yang punya run PENUH lebih baru dari dosen yang sama (SUCCESS,
+  records_failed 0, mode penuh/serpapi_penuh) "digantikan": tidak
+  dimuat, karena run penuh itu sudah memuat semua publikasi. Run
+  incremental tidak pernah menggantikan run penuh.
+- Kembar dalam satu run (title + publication_year sama) dilebur ke satu
+  wakil (sitasi detail terbanyak, seri: urutan pertama); jumlahnya
+  dilaporkan sebagai peringatan, tanpa judul.
 - Run yang LEBIH TUA dari run dosen itu yang sudah dimuat ("tertinggal")
   TIDAK dimuat: memuatnya sekarang akan menimpa data run yang lebih baru
   (UPSERT "nilai non-NULL terakhir menang" dan penulisan ulang 3j).
@@ -33,6 +40,7 @@ Cara menjalankan
     python src/pipeline/muat_core_dari_raw.py --dry-run
     python src/pipeline/muat_core_dari_raw.py
     python src/pipeline/muat_core_dari_raw.py --id <SCHOLAR_ID> --maks-run 5
+    python src/pipeline/muat_core_dari_raw.py --result-id 5 --dry-run
     python src/pipeline/muat_core_dari_raw.py --url postgresql+psycopg://...
 
 Exit code
@@ -96,13 +104,23 @@ def parse_args(argv=None):
     p.add_argument("--maks-run", type=_bilangan_positif, default=None,
                    help="Muat paling banyak N run (urutan waktu); default "
                         "tanpa batas")
+    p.add_argument("--result-id", dest="result_id", type=_bilangan_positif,
+                   default=None,
+                   help="PINTU DARURAT: muat SATU run tertentu, juga bila "
+                        "rencana menandainya digantikan/tertinggal (dengan "
+                        "peringatan). Run fatal, tanpa data, atau sudah "
+                        "dimuat tetap tidak dimuat. Tidak bersama --id/--maks-run")
     p.add_argument("--file", default=DEFAULT_ROSTER,
                    help="Roster Excel sebagai referensi identitas/prodi "
                         "(dibaca saja; default: %(default)s)")
     p.add_argument("--tanpa-referensi", action="store_true",
                    help="BERBAHAYA: muat tanpa roster. program_study pemilik "
                         "tetap NULL dan SEMUA author belum terverifikasi")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.result_id is not None and (args.scholar_id is not None
+                                       or args.maks_run is not None):
+        p.error("--result-id tidak boleh bersama --id atau --maks-run")
+    return args
 
 
 def _hitung(rencana):
@@ -124,6 +142,8 @@ def cetak_rencana(rencana, akan, judul):
         len({r["scholar_id"] for r in akan})))
     print("    sudah dimuat (dilewati)              : {}".format(
         k.get(postgres.KELAS_SUDAH_DIMUAT, 0)))
+    print("    digantikan run penuh lebih baru      : {}".format(
+        k.get(postgres.KELAS_DIGANTIKAN, 0)))
     print("    tertinggal (lebih tua dari run dimuat): {}".format(
         k.get(postgres.KELAS_TERTINGGAL, 0)))
     print("    ditolak (status bukan SUCCESS/PARTIAL): {}".format(
@@ -133,9 +153,91 @@ def cetak_rencana(rencana, akan, judul):
             and r["n_baris"] > 0)))
     print("    tanpa data                           : {}".format(
         k.get(postgres.KELAS_TANPA_DATA, 0)))
-    ditunda = k.get(postgres.KELAS_AKAN_DIMUAT, 0) - len(akan)
+    ditunda = k.get(postgres.KELAS_AKAN_DIMUAT, 0) - len(
+        [r for r in akan if r["kelas"] == postgres.KELAS_AKAN_DIMUAT])
     if ditunda:
         print("    ditunda karena --maks-run            : {}".format(ditunda))
+
+
+def _referensi_dry_run(args):
+    """Roster untuk SIMULASI dry-run: None bila --tanpa-referensi atau
+    roster tidak ada/tidak terbaca (simulasi tetap jalan tanpa aturan
+    longgar, dengan catatan)."""
+    if args.tanpa_referensi:
+        print("  Simulasi tanpa roster (--tanpa-referensi): aturan pemilik "
+              "longgar tidak aktif.")
+        return None
+    path = Path(args.file)
+    if not path.is_file():
+        print("  CATATAN: roster tidak ditemukan; simulasi tanpa roster "
+              "(aturan pemilik longgar tidak aktif). Pemuatan sungguhan "
+              "akan berhenti.")
+        return None
+    from src.pipeline.run_batch import baca_daftar
+    try:
+        return baca_daftar(str(path))
+    except Exception as exc:
+        print("  CATATAN: roster tidak terbaca ({}); simulasi tanpa "
+              "roster.".format(type(exc).__name__))
+        return None
+
+
+def cetak_simulasi(akan, referensi, url=None):
+    """Dry-run: jalankan tahap transformasi yang sama dengan pemuatan
+    sungguhan untuk run yang akan dimuat (SELECT saja) dan cetak
+    HITUNGAN: kembar dilebur dan pemilik profil yang cocok. Tanpa
+    judul, nama, NIP, atau scholar_id. Kembalikan jumlah peringatan,
+    atau None bila simulasi gagal membaca RAW."""
+    if not akan:
+        return 0
+    total = {"n_baris": 0, "publikasi": 0, "kembar_dilebur": 0,
+             "pemilik_ketat": 0, "pemilik_longgar": 0, "tanpa_pemilik": 0,
+             "tautan_penulis": 0}
+    alasan, belum_verifikasi = {}, 0
+    print("  Simulasi run yang akan dimuat (tidak ada yang ditulis):")
+    for r in akan:
+        try:
+            s = postgres.simulasi_muat_run(r["result_id"], baris_referensi=referensi,
+                                           url=url)
+        except Exception as exc:
+            sys.stdout.flush()
+            print("GAGAL simulasi result_id {}: {}".format(
+                r["result_id"], type(exc).__name__), file=sys.stderr)
+            return None
+        for kunci in total:
+            total[kunci] += s[kunci]
+        for a, n in s["alasan_tanpa"].items():
+            alasan[a] = alasan.get(a, 0) + n
+        belum_verifikasi += 0 if s["verifikasi_ok"] else 1
+        if len(akan) <= 20:
+            print("    result_id {}: {} baris -> {} publikasi; kembar dilebur {}; "
+                  "pemilik ketat {}, longgar {}, tanpa pemilik {}".format(
+                      r["result_id"], s["n_baris"], s["publikasi"],
+                      s["kembar_dilebur"], s["pemilik_ketat"],
+                      s["pemilik_longgar"], s["tanpa_pemilik"]))
+    print("    baris RAW                            : {}".format(total["n_baris"]))
+    print("    publikasi ke staging/core            : {}".format(total["publikasi"]))
+    print("    tautan penulis                       : {}".format(total["tautan_penulis"]))
+    print("    kembar dilebur                       : {}".format(total["kembar_dilebur"]))
+    print("    pemilik cocok (ketat)                : {}".format(total["pemilik_ketat"]))
+    print("    pemilik cocok (longgar, cocok_longgar): {}".format(total["pemilik_longgar"]))
+    print("    publikasi tanpa pemilik              : {}".format(total["tanpa_pemilik"]))
+    peringatan = 0
+    if total["kembar_dilebur"]:
+        peringatan += 1
+        print("  PERINGATAN: {} entri kembar (judul + tahun sama dalam satu run) "
+              "dilebur ke wakilnya (sitasi detail terbanyak).".format(
+                  total["kembar_dilebur"]))
+    if total["tanpa_pemilik"]:
+        peringatan += 1
+        print("  PERINGATAN: {} publikasi tanpa pemilik profil; alasan: {}".format(
+            total["tanpa_pemilik"],
+            ", ".join("{} {}".format(a, n) for a, n in sorted(alasan.items()))))
+    if belum_verifikasi:
+        peringatan += 1
+        print("  PERINGATAN: {} run dengan identitas pemilik belum terverifikasi "
+              "roster (aturan longgar tidak aktif).".format(belum_verifikasi))
+    return peringatan
 
 
 def _baca_referensi(args):
@@ -183,12 +285,35 @@ def main(argv=None):
             file=sys.stderr)
         return EXIT_DB
 
-    akan = [r for r in rencana if r["kelas"] == postgres.KELAS_AKAN_DIMUAT]
-    if args.maks_run is not None:
-        akan = akan[:args.maks_run]
+    if args.result_id is not None:
+        # Pintu darurat: satu run tertentu.
+        pilihan = [r for r in rencana if r["result_id"] == args.result_id]
+        if not pilihan:
+            sys.stdout.flush()
+            print("GAGAL: result_id {} tidak ada di RAW.".format(args.result_id),
+                  file=sys.stderr)
+            return EXIT_ARGUMEN
+        r = pilihan[0]
+        print("  --result-id {}: kelas rencana {}.".format(r["result_id"], r["kelas"]))
+        if r["kelas"] in (postgres.KELAS_FATAL, postgres.KELAS_TANPA_DATA,
+                          postgres.KELAS_SUDAH_DIMUAT):
+            print("  Run ini tidak dimuat ({}).".format(r["kelas"]))
+            akan = []
+        else:
+            if r["kelas"] != postgres.KELAS_AKAN_DIMUAT:
+                print("  PERINGATAN: run ini {} menurut rencana; dimuat karena "
+                      "--result-id (pintu darurat).".format(r["kelas"]))
+            akan = [r]
+    else:
+        akan = [r for r in rencana if r["kelas"] == postgres.KELAS_AKAN_DIMUAT]
+        if args.maks_run is not None:
+            akan = akan[:args.maks_run]
 
     if args.dry_run:
         cetak_rencana(rencana, akan, "Rencana (tidak ada yang ditulis)")
+        referensi = _referensi_dry_run(args)
+        if cetak_simulasi(akan, referensi, url=args.url) is None:
+            return EXIT_DB
         return EXIT_OK
 
     try:
@@ -198,6 +323,7 @@ def main(argv=None):
 
     cetak_rencana(rencana, akan, "Rencana")
     dimuat, gagal, dilewati_gagal, lain = 0, 0, 0, 0
+    kembar, longgar = 0, 0
     dosen_gagal = set()
     try:
         for r in akan:
@@ -215,6 +341,8 @@ def main(argv=None):
                 continue
             if stat.get("status") == postgres.STATUS_LOADED:
                 dimuat += 1
+                kembar += stat.get("kembar_dilebur", 0)
+                longgar += stat.get("publication_authors_cocok_longgar", 0)
             else:
                 lain += 1
     except KeyboardInterrupt:
@@ -227,6 +355,8 @@ def main(argv=None):
     print("    tidak dimuat (status lain/sudah)     : {}".format(lain))
     print("    gagal                                : {}".format(gagal))
     print("    dilewati karena run sebelumnya gagal : {}".format(dilewati_gagal))
+    print("    kembar dilebur                       : {}".format(kembar))
+    print("    tautan pemilik cocok_longgar         : {}".format(longgar))
     return EXIT_GAGAL_MUAT if gagal else EXIT_OK
 
 

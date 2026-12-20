@@ -216,6 +216,8 @@ __all__ = [
     "baca_judul_tersimpan",
     "baca_citation_tersimpan",
     "daftar_run_core_dari_raw",
+    "simulasi_muat_run",
+    "lebur_kembar",
     "muat_core_dari_raw",
     "ids_riwayat_lengkap",
 ]
@@ -2303,6 +2305,12 @@ def _stats_kosong():
         "publication_authors_skipped_downgrade": 0,
         "metrics_inserted": 0,
         "skipped": 0,
+        # Publikasi kembar dalam satu run (title + publication_year
+        # sama) yang dilebur ke satu wakil (lebur_kembar).
+        "kembar_dilebur": 0,
+        # Tautan penulis yang ditautkan ke pemilik lewat aturan longgar
+        # A/B (posisi_pemilik_longgar).
+        "publication_authors_cocok_longgar": 0,
     }
 
 
@@ -2523,12 +2531,13 @@ def write_raw_scrape_result(envelope, scholar_id, raw_conn=None,
     # (circular import).
     from src.loading.author_records import (
         bangun_record_author, prodi_pemilik, PEMILIK, BUKAN,
-        SUMBER_DAFTAR, SUMBER_DETAIL,
+        COCOK_LONGGAR, SUMBER_DAFTAR, SUMBER_DETAIL,
     )
 
     data_author = envelope.get("data") or {}
     records_per_baris = []
     jumlah_total = jumlah_pemilik = jumlah_bukan = jumlah_belum = 0
+    jumlah_longgar = 0
     jumlah_terpotong = 0
     jumlah_tanpa_penulis = 0
     for baris in data_author.get("rows") or []:
@@ -2557,6 +2566,8 @@ def write_raw_scrape_result(envelope, scholar_id, raw_conn=None,
                 jumlah_pemilik += 1
             elif status_r == BUKAN:
                 jumlah_bukan += 1
+            elif status_r == COCOK_LONGGAR:
+                jumlah_longgar += 1
             else:
                 jumlah_belum += 1
         if any(r["daftar_terpotong"] for r in rekaman):
@@ -2570,6 +2581,9 @@ def write_raw_scrape_result(envelope, scholar_id, raw_conn=None,
         "author_pemilik_profil": jumlah_pemilik,
         "author_bukan_pemilik": jumlah_bukan,
         "author_belum_terverifikasi": jumlah_belum,
+        # Kecocokan longgar aturan A/B (status cocok_longgar), dihitung
+        # terpisah supaya tidak tercampur dengan pemilik_profil.
+        "author_cocok_longgar": jumlah_longgar,
         "publikasi_daftar_terpotong": jumlah_terpotong,
         "publikasi_tanpa_penulis": jumlah_tanpa_penulis,
         # Dua hitungan PENYIMPANAN (G2-B, D4): diisi/diubah HANYA di
@@ -3014,6 +3028,17 @@ def load_core_rows(core, conn=None, run_id=None, profil=None,
                     publikasi_skip.add(indeks)
                     statistik["publication_authors_skipped_downgrade"] += 1
 
+        # Pencocokan LONGGAR pemilik (aturan A/B): hanya publikasi
+        # bersumber detail, hanya bila aturan ketat tidak menemukan
+        # pemilik, dan hanya bila identitas pemilik lolos verifikasi
+        # roster (roster juga dipakai menolak kandidat yang cocok
+        # dengan dosen lain). Tanpa roster -> tidak ada kecocokan
+        # longgar sama sekali.
+        tautan_longgar = rencana_pemilik(
+            core, baris_referensi,
+            (profil or {}).get("scholar_id") or pemilik.get("scholar_id"),
+            pemilik.get("name"))["tautan_longgar"]
+
         for tautan in core["publication_authors"]:
             indeks = tautan["publication_index"]
             if indeks in publikasi_skip:
@@ -3046,6 +3071,11 @@ def load_core_rows(core, conn=None, run_id=None, profil=None,
                 # langkah 1), jadi hasil cari-nya pemilik_id itu
                 # sendiri.
                 nama_bersih = _normalisasi_nama(nama_pemilik)
+            elif (indeks, tautan["author_order"]) in tautan_longgar:
+                # Kecocokan longgar: author_name tetap nama apa adanya
+                # (jejak audit), author_id menunjuk pemilik.
+                nama_bersih = _normalisasi_nama(nama_pemilik)
+                statistik["publication_authors_cocok_longgar"] += 1
             # Resolusi cache-ONLY (migrasi 14): tautan TIDAK PERNAH
             # membuat author baru. Nama yang dikenal di cache (termasuk
             # pemilik) memakai author_id itu; nama yang tidak dikenal
@@ -3458,6 +3488,10 @@ def _muat_core_dari_envelope(envelope, raw_result_id, conn=None,
         return statistik
 
     core = to_core_rows(data, retrieved_at=envelope.get("finished_at"))
+    # Kembar dalam satu run dilebur ke satu wakil SEBELUM menyentuh
+    # core, supaya nilai dua artikel berbeda tidak bercampur lewat
+    # UPSERT (title, publication_year) yang sama.
+    core, n_kembar = lebur_kembar(core, data.get("rows") or [])
     # Profil untuk staging: hanya kalau tahap raw mengembalikan
     # result_id (kunci UNIQUE staging). Kalau tidak, staging dilewati
     # dan core tetap ditulis seperti biasa.
@@ -3475,7 +3509,116 @@ def _muat_core_dari_envelope(envelope, raw_result_id, conn=None,
     statistik = load_core_rows(core, conn=conn, run_id=run_id, profil=profil,
                                baris_referensi=baris_referensi, **opsi_url)
     statistik["raw_result_id"] = raw_result_id
+    statistik["kembar_dilebur"] = n_kembar
     return statistik
+
+
+# ============================================================
+# KEMBAR DALAM SATU RUN DAN RENCANA PEMILIK (murni, tanpa DB)
+# ============================================================
+
+def _sitasi_detail(baris):
+    """Total sitasi halaman detail sebagai int; tidak ada -> 0."""
+    nilai = (baris or {}).get("detail_citations")
+    if isinstance(nilai, int) and not isinstance(nilai, bool):
+        return nilai
+    if isinstance(nilai, str) and nilai.strip().isdigit():
+        return int(nilai.strip())
+    return 0
+
+
+def lebur_kembar(core, rows):
+    """Lebur publikasi kembar dalam SATU run ke satu wakil.
+
+    Kunci core (title, publication_year) TIDAK diubah: dua artikel
+    berbeda dengan judul dan tahun daftar sama memang menjadi satu
+    baris core. Tanpa peleburan, keduanya di-UPSERT berturut-turut ke
+    baris itu, sehingga nilai non-NULL keduanya bercampur (COALESCE),
+    metrics tercatat dua kali, dan tautan penulis saling menimpa.
+
+    Wakil: entri dengan total sitasi detail terbanyak; seri -> entri
+    paling awal di daftar. Entri lain dibuang SELURUHNYA (publikasi,
+    metrics, tautan penulis), jadi tidak ada nilai yang bercampur.
+    publication_index tautan dinomori ulang mengikuti publikasi yang
+    tersisa. `rows` = data["rows"] envelope, sejajar dengan
+    core["publications"].
+
+    Mengembalikan (core_baru, jumlah_entri_dilebur). Input tidak
+    dimutasi; tanpa kembar, core dikembalikan apa adanya.
+    """
+    publikasi = core.get("publications") or []
+    kelompok = {}
+    for i, pub in enumerate(publikasi):
+        kelompok.setdefault((pub.get("title"), pub.get("publication_year")),
+                            []).append(i)
+    simpan = []
+    for anggota in kelompok.values():
+        if len(anggota) == 1:
+            simpan.append(anggota[0])
+            continue
+        wakil = max(anggota, key=lambda i: (
+            _sitasi_detail(rows[i] if i < len(rows) else None), -i))
+        simpan.append(wakil)
+    if len(simpan) == len(publikasi):
+        return core, 0
+    simpan.sort()
+    nomor_baru = {lama: baru for baru, lama in enumerate(simpan)}
+    hasil = dict(core)
+    hasil["publications"] = [publikasi[i] for i in simpan]
+    hasil["publication_metrics"] = [core["publication_metrics"][i] for i in simpan]
+    hasil["publication_authors"] = [
+        dict(t, publication_index=nomor_baru[t["publication_index"]])
+        for t in core.get("publication_authors") or []
+        if t["publication_index"] in nomor_baru]
+    return hasil, len(publikasi) - len(simpan)
+
+
+def rencana_pemilik(core, baris_referensi, scholar_id, nama_pemilik):
+    """Posisi pemilik per publikasi menurut aturan yang dipakai
+    load_core_rows (murni, tanpa DB).
+
+    Kembalikan dict:
+      - "ketat"          : indeks publikasi dengan pemilik lewat aturan
+                           ketat (eksak, bentuk pendek, varian detail);
+      - "longgar"        : indeks publikasi dengan pemilik lewat aturan
+                           longgar A/B (tanpa kecocokan ketat);
+      - "tanpa_pemilik"  : indeks publikasi tanpa pemilik;
+      - "alasan_tanpa"   : {indeks: alasan posisi_pemilik_longgar};
+      - "tautan_longgar" : set (publication_index, author_order);
+      - "verifikasi_ok"  : identitas pemilik lolos verifikasi roster.
+    Aturan longgar hanya aktif bila roster ada dan verifikasi lolos.
+    """
+    from src.loading.author_records import (
+        SUMBER_DAFTAR, SUMBER_DETAIL, _STATUS_OK, nama_dosen_lain,
+        posisi_pemilik, posisi_pemilik_longgar, verifikasi_pemilik_profil)
+
+    verifikasi_ok = bool(baris_referensi) and verifikasi_pemilik_profil(
+        nama_pemilik, scholar_id, baris_referensi)[0] == _STATUS_OK
+    dosen_lain = nama_dosen_lain(baris_referensi, scholar_id) if verifikasi_ok else []
+    per_pub = {}
+    for t in core.get("publication_authors") or []:
+        per_pub.setdefault(t["publication_index"], []).append(t)
+    hasil = {"ketat": set(), "longgar": set(), "tanpa_pemilik": set(),
+             "alasan_tanpa": {}, "tautan_longgar": set(),
+             "verifikasi_ok": verifikasi_ok}
+    for indeks, pub in enumerate(core.get("publications") or []):
+        tautan = sorted(per_pub.get(indeks, []), key=lambda t: t["author_order"])
+        nama = [t.get("author_name") for t in tautan]
+        detail = pub.get("author_source") == "detail"
+        if posisi_pemilik(nama, nama_pemilik,
+                          SUMBER_DETAIL if detail else SUMBER_DAFTAR):
+            hasil["ketat"].add(indeks)
+            continue
+        alasan = "bukan_detail" if not detail else "tanpa_roster"
+        if detail and verifikasi_ok:
+            posisi, alasan = posisi_pemilik_longgar(nama, nama_pemilik, dosen_lain)
+            if posisi is not None:
+                hasil["longgar"].add(indeks)
+                hasil["tautan_longgar"].add((indeks, tautan[posisi]["author_order"]))
+                continue
+        hasil["tanpa_pemilik"].add(indeks)
+        hasil["alasan_tanpa"][indeks] = alasan
+    return hasil
 
 
 # ============================================================
@@ -3605,6 +3748,16 @@ KELAS_SUDAH_DIMUAT = "sudah_dimuat"
 KELAS_TERTINGGAL = "tertinggal"  # lebih tua dari run yang sudah dimuat
 KELAS_FATAL = "ditolak_status"  # status selain SUCCESS/PARTIAL_SUCCESS
 KELAS_TANPA_DATA = "tanpa_data"  # SUCCESS/PARTIAL tetapi data None
+# Ada run PENUH yang lebih baru dari dosen yang sama (SUCCESS,
+# records_failed 0): run ini tidak dimuat (dihitung saat pemuatan,
+# tanpa kolom baru).
+KELAS_DIGANTIKAN = "digantikan"
+
+#: mode_ambil run penuh yang boleh menggantikan run lebih tua: daftar
+#: utuh + detail semua publikasi. Run incremental, lanjutan (hanya
+#: sebagian baris), daftar-saja/tanpa_detail, dan run lama tanpa
+#: mode_ambil tidak pernah menggantikan.
+MODE_PENUH_PENGGANTI = ("penuh", "serpapi_penuh")
 
 _SQL_DAFTAR_RUN_CORE = (
     "SELECT s.result_id, s.scholar_id, s.status, "
@@ -3612,6 +3765,8 @@ _SQL_DAFTAR_RUN_CORE = (
     "  CASE WHEN jsonb_typeof(s.raw_envelope->'data'->'rows') = 'array' "
     "       THEN jsonb_array_length(s.raw_envelope->'data'->'rows') "
     "       ELSE 0 END AS n_baris, "
+    "  s.raw_envelope->'data'->>'mode_ambil' AS mode_ambil, "
+    "  s.raw_envelope->>'records_failed' AS records_failed, "
     "  (EXISTS (SELECT 1 FROM staging.stg_authors a "
     "           WHERE a.result_id = s.result_id) "
     "   OR EXISTS (SELECT 1 FROM staging.stg_publications p "
@@ -3620,6 +3775,18 @@ _SQL_DAFTAR_RUN_CORE = (
     "{filter} "
     "ORDER BY s.scholar_id, s.scraped_at, s.result_id"
 )
+
+
+def _run_penuh_pengganti(r):
+    """True bila baris rencana `r` adalah run penuh yang boleh
+    menggantikan run lebih tua: SUCCESS, punya data, records_failed 0,
+    mode_ambil di MODE_PENUH_PENGGANTI."""
+    try:
+        gagal = int(r.get("records_failed"))
+    except (TypeError, ValueError):
+        return False
+    return (r.get("status") == "SUCCESS" and bool(r.get("ada_data"))
+            and gagal == 0 and r.get("mode_ambil") in MODE_PENUH_PENGGANTI)
 
 
 def daftar_run_core_dari_raw(scholar_id=None, url=None, conn=None) -> list:
@@ -3640,7 +3807,16 @@ def daftar_run_core_dari_raw(scholar_id=None, url=None, conn=None) -> list:
                         data run yang lebih baru (butuh keputusan);
       - ditolak_status: status fatal/lain (sama dengan load_scholar_run,
                         run fatal tidak pernah masuk core);
-      - tanpa_data    : SUCCESS/PARTIAL_SUCCESS tanpa `data`.
+      - tanpa_data    : SUCCESS/PARTIAL_SUCCESS tanpa `data`;
+      - digantikan    : belum dimuat, dan ada run PENUH yang LEBIH BARU
+                        dari dosen yang sama (SUCCESS, records_failed 0,
+                        mode_ambil di MODE_PENUH_PENGGANTI). Run penuh
+                        itu sudah memuat semua publikasi; memuat run
+                        lama lebih dulu hanya menyisakan nilai usang
+                        lewat aturan "nilai non-NULL terakhir menang".
+                        Run incremental tidak pernah menggantikan.
+    Urutan pemeriksaan: ditolak_status, tanpa_data, sudah_dimuat,
+    digantikan, tertinggal, akan_dimuat.
     """
     filter_ = "WHERE s.scholar_id = :sid" if scholar_id is not None else ""
     sql = sa.text(_SQL_DAFTAR_RUN_CORE.format(filter=filter_))
@@ -3659,6 +3835,11 @@ def daftar_run_core_dari_raw(scholar_id=None, url=None, conn=None) -> list:
     for i, r in enumerate(baris):
         if r["sudah_dimuat"]:
             terbaru_dimuat[r["scholar_id"]] = i
+    # Posisi run PENUH pengganti terbaru, per scholar_id.
+    terbaru_penuh = {}
+    for i, r in enumerate(baris):
+        if _run_penuh_pengganti(r):
+            terbaru_penuh[r["scholar_id"]] = i
     for i, r in enumerate(baris):
         if r["status"] not in STATUS_RUN_TERSIMPAN:
             r["kelas"] = KELAS_FATAL
@@ -3666,6 +3847,8 @@ def daftar_run_core_dari_raw(scholar_id=None, url=None, conn=None) -> list:
             r["kelas"] = KELAS_TANPA_DATA
         elif r["sudah_dimuat"]:
             r["kelas"] = KELAS_SUDAH_DIMUAT
+        elif i < terbaru_penuh.get(r["scholar_id"], -1):
+            r["kelas"] = KELAS_DIGANTIKAN
         elif i < terbaru_dimuat.get(r["scholar_id"], -1):
             r["kelas"] = KELAS_TERTINGGAL
         else:
@@ -3723,6 +3906,49 @@ def muat_core_dari_raw(result_id, conn=None, baris_referensi=None, url=None):
         return statistik
     return _muat_core_dari_envelope(envelope, result_id, conn=conn,
                                     baris_referensi=baris_referensi, url=url)
+
+
+def simulasi_muat_run(result_id, baris_referensi=None, url=None) -> dict:
+    """SIMULASI pemuatan satu run untuk dry-run (SELECT saja).
+
+    Membaca envelope, lalu menjalankan to_core_rows, lebur_kembar, dan
+    rencana_pemilik yang SAMA dengan jalur muat sungguhan, tanpa
+    menulis apa pun. Kembalikan dict hitungan (tanpa judul/nama):
+    n_baris, publikasi, kembar_dilebur, pemilik_ketat, pemilik_longgar,
+    tanpa_pemilik, alasan_tanpa (hitungan per alasan), verifikasi_ok,
+    tautan_penulis.
+    """
+    sql = sa.text("SELECT s.raw_envelope FROM raw.scholar_scrape_result s "
+                  "WHERE s.result_id = :rid")
+    baca = connect(url=url)
+    try:
+        hasil = baca.execute(sql, {"rid": result_id}).first()
+    finally:
+        baca.close()
+    if hasil is None:
+        raise LoaderError("result_id {} tidak ada di raw.scholar_scrape_result"
+                          .format(result_id))
+    envelope = hasil[0] or {}
+    data = envelope.get("data") or {}
+    rows = data.get("rows") or []
+    core = to_core_rows(data, retrieved_at=envelope.get("finished_at"))
+    core, n_kembar = lebur_kembar(core, rows)
+    rp = rencana_pemilik(core, baris_referensi, data.get("scholar_id"),
+                         data.get("name"))
+    alasan = {}
+    for a in rp["alasan_tanpa"].values():
+        alasan[a] = alasan.get(a, 0) + 1
+    return {
+        "n_baris": len(rows),
+        "publikasi": len(core["publications"]),
+        "kembar_dilebur": n_kembar,
+        "pemilik_ketat": len(rp["ketat"]),
+        "pemilik_longgar": len(rp["longgar"]),
+        "tanpa_pemilik": len(rp["tanpa_pemilik"]),
+        "alasan_tanpa": alasan,
+        "verifikasi_ok": rp["verifikasi_ok"],
+        "tautan_penulis": len(core["publication_authors"]),
+    }
 
 
 def ids_riwayat_lengkap(scholar_ids, url=None) -> set:

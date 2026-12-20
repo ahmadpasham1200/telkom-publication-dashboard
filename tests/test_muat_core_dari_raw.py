@@ -228,6 +228,13 @@ def _pasang_skrip(monkeypatch, rencana, gagal_pada=()):
         return {"status": pg.STATUS_LOADED}
 
     monkeypatch.setattr(pg, "muat_core_dari_raw", muat)
+
+    def simulasi(rid, baris_referensi=None, url=None):
+        # Simulasi dry-run tiruan: tanpa database.
+        return {"n_baris": 2, "publikasi": 2, "kembar_dilebur": 0,
+                "pemilik_ketat": 2, "pemilik_longgar": 0, "tanpa_pemilik": 0,
+                "alasan_tanpa": {}, "verifikasi_ok": True, "tautan_penulis": 4}
+    monkeypatch.setattr(pg, "simulasi_muat_run", simulasi)
     return dimuat
 
 
@@ -541,3 +548,211 @@ def test_integrasi_muat_dua_kali_hitungan_sama(db_uji, tmp_path, monkeypatch, ca
     assert _hitung_semua() == satu           # idempoten, metrics tidak ganda
     out = capsys.readouterr().out
     assert "sudah dimuat (dilewati)              : 4" in out
+
+
+# ============================================================
+# Run digantikan, --result-id, dan kembar dalam satu run
+# ============================================================
+
+def _run_mode(rid, sid, mode, status="SUCCESS", gagal=0, n=61, dimuat=False):
+    return _Baris(result_id=rid, scholar_id=sid, status=status, ada_data=True,
+                  n_baris=n, sudah_dimuat=dimuat, mode_ambil=mode,
+                  records_failed=str(gagal))
+
+
+def _kelas(monkeypatch, baris):
+    conn = _ConnBaca(baris=baris)
+    return {r["result_id"]: r["kelas"]
+            for r in pg.daftar_run_core_dari_raw(conn=conn)}
+
+
+def test_kasus_nyata_run_4_digantikan_run_5(monkeypatch):
+    """Tiruan kasus nyata: dua run serpapi_penuh SUCCESS berurutan untuk
+    dosen yang sama -> run 4 digantikan, hanya run 5 yang dimuat; run
+    RATE_LIMITED tetap ditolak seperti sebelumnya."""
+    kelas = _kelas(monkeypatch, [
+        _run_mode(1, "UJI_A", None, status="RATE_LIMITED", n=0),
+        _run_mode(4, "UJI_A", "serpapi_penuh"),
+        _run_mode(5, "UJI_A", "serpapi_penuh"),
+    ])
+    assert kelas == {1: pg.KELAS_FATAL, 4: pg.KELAS_DIGANTIKAN,
+                     5: pg.KELAS_AKAN_DIMUAT}
+
+
+def test_incremental_setelah_penuh_tetap_dimuat(monkeypatch):
+    kelas = _kelas(monkeypatch, [
+        _run_mode(1, "UJI_A", "serpapi_penuh"),
+        _run_mode(2, "UJI_A", "serpapi_incremental", n=2),
+        _run_mode(3, "UJI_A", "incremental", n=1),
+    ])
+    assert set(kelas.values()) == {pg.KELAS_AKAN_DIMUAT}
+
+
+def test_incremental_sebelum_penuh_digantikan(monkeypatch):
+    kelas = _kelas(monkeypatch, [
+        _run_mode(1, "UJI_A", "incremental", n=2),
+        _run_mode(2, "UJI_A", "penuh"),
+    ])
+    assert kelas == {1: pg.KELAS_DIGANTIKAN, 2: pg.KELAS_AKAN_DIMUAT}
+
+
+@pytest.mark.parametrize("pengganti", [
+    _run_mode(2, "UJI_A", "serpapi_penuh", gagal=1),            # ada kegagalan
+    _run_mode(2, "UJI_A", "serpapi_penuh", status="PARTIAL_SUCCESS"),
+    _run_mode(2, "UJI_A", "serpapi_lanjutan"),                 # sebagian baris
+    _run_mode(2, "UJI_A", "serpapi_incremental"),
+    _run_mode(2, "UJI_A", "serpapi_daftar"),
+    _run_mode(2, "UJI_A", "tanpa_detail"),
+    _run_mode(2, "UJI_A", None),                               # run lama tanpa mode
+])
+def test_bukan_run_penuh_tidak_menggantikan(monkeypatch, pengganti):
+    kelas = _kelas(monkeypatch, [_run_mode(1, "UJI_A", "serpapi_penuh"), pengganti])
+    assert kelas[1] == pg.KELAS_AKAN_DIMUAT
+
+
+def test_penggantian_per_dosen_dan_fatal_tetap_ditolak(monkeypatch):
+    kelas = _kelas(monkeypatch, [
+        _run_mode(1, "UJI_A", "serpapi_penuh"),
+        _run_mode(2, "UJI_A", None, status="RATE_LIMITED", n=0),
+        _run_mode(3, "UJI_B", "serpapi_penuh"),
+        _run_mode(4, "UJI_A", "serpapi_penuh"),
+    ])
+    assert kelas == {1: pg.KELAS_DIGANTIKAN, 2: pg.KELAS_FATAL,
+                     4: pg.KELAS_AKAN_DIMUAT, 3: pg.KELAS_AKAN_DIMUAT}
+
+
+def test_sudah_dimuat_tidak_menjadi_digantikan(monkeypatch):
+    kelas = _kelas(monkeypatch, [
+        _run_mode(1, "UJI_A", "serpapi_penuh", dimuat=True),
+        _run_mode(2, "UJI_A", "serpapi_penuh"),
+    ])
+    assert kelas == {1: pg.KELAS_SUDAH_DIMUAT, 2: pg.KELAS_AKAN_DIMUAT}
+
+
+_RENCANA_GANTI = [
+    _r(4, "ID_A", pg.KELAS_DIGANTIKAN, n=61), _r(5, "ID_A", n=61),
+    _r(1, "ID_A", pg.KELAS_FATAL, n=0),
+]
+
+
+def test_cli_hanya_memuat_run_5(monkeypatch, tmp_path, capsys):
+    dimuat = _pasang_skrip(monkeypatch, _RENCANA_GANTI)
+    rc = mcr.main(["--file", _roster(tmp_path / "r.xlsx")])
+    assert rc == 0 and [d[0] for d in dimuat] == [5]
+    assert "digantikan run penuh lebih baru      : 1" in capsys.readouterr().out
+
+
+def test_dry_run_digantikan_dan_simulasi(monkeypatch, tmp_path, capsys):
+    dimuat = _pasang_skrip(monkeypatch, _RENCANA_GANTI)
+    disimulasi = []
+
+    def simulasi(rid, baris_referensi=None, url=None):
+        disimulasi.append((rid, baris_referensi is not None))
+        return {"n_baris": 61, "publikasi": 60, "kembar_dilebur": 1,
+                "pemilik_ketat": 58, "pemilik_longgar": 2, "tanpa_pemilik": 0,
+                "alasan_tanpa": {}, "verifikasi_ok": True, "tautan_penulis": 270}
+    monkeypatch.setattr(pg, "simulasi_muat_run", simulasi)
+    rc = mcr.main(["--dry-run", "--file", _roster(tmp_path / "r.xlsx")])
+    out = capsys.readouterr().out
+    assert rc == 0 and dimuat == [] and disimulasi == [(5, True)]
+    assert "digantikan run penuh lebih baru      : 1" in out
+    assert "baris publikasi di run itu         : 61" in out
+    assert "kembar dilebur                       : 1" in out
+    assert "pemilik cocok (longgar, cocok_longgar): 2" in out
+    assert "PERINGATAN: 1 entri kembar" in out
+    assert "tanpa pemilik profil" not in out
+    assert "ID_A" not in out
+
+
+def test_result_id_pintu_darurat_memuat_run_digantikan(monkeypatch, tmp_path, capsys):
+    dimuat = _pasang_skrip(monkeypatch, _RENCANA_GANTI)
+    rc = mcr.main(["--result-id", "4", "--file", _roster(tmp_path / "r.xlsx")])
+    assert rc == 0 and [d[0] for d in dimuat] == [4]
+    assert "pintu darurat" in capsys.readouterr().out
+
+
+def test_result_id_fatal_tetap_tidak_dimuat(monkeypatch, tmp_path):
+    dimuat = _pasang_skrip(monkeypatch, _RENCANA_GANTI)
+    assert mcr.main(["--result-id", "1", "--file", _roster(tmp_path / "r.xlsx")]) == 0
+    assert dimuat == []
+
+
+def test_result_id_tidak_ada_exit_2(monkeypatch, tmp_path):
+    _pasang_skrip(monkeypatch, _RENCANA_GANTI)
+    assert mcr.main(["--result-id", "99", "--file",
+                     _roster(tmp_path / "r.xlsx")]) == mcr.EXIT_ARGUMEN
+
+
+@pytest.mark.parametrize("tambahan", [["--id", "X"], ["--maks-run", "1"]])
+def test_result_id_tidak_bersama_id_atau_maks_run(tambahan):
+    with pytest.raises(SystemExit):
+        mcr.parse_args(["--result-id", "5", *tambahan])
+
+
+# ---------- kembar dalam satu run ----------
+
+def _core_kembar():
+    """Tiga publikasi: indeks 0 dan 2 kembar (judul+tahun sama)."""
+    from src.transformation.publications import to_core_rows
+    data = {"name": "Profil Uji", "scholar_id": "UJI_A", "h_index": 1, "rows": [
+        {"title": "Judul Kembar", "publication_year": 2020, "citations": 3,
+         "detail_authors": "A Satu, B Dua", "detail_citations": "3",
+         "detail_publisher": "Penerbit Satu", "detail_pages": None,
+         "detail_link": "https://contoh/1"},
+        {"title": "Judul Lain", "publication_year": 2021, "citations": 1,
+         "detail_authors": "C Tiga", "detail_citations": "1"},
+        {"title": "Judul Kembar", "publication_year": 2020, "citations": 9,
+         "detail_authors": "D Empat, E Lima, F Enam", "detail_citations": "9",
+         "detail_publisher": None, "detail_pages": "10-20",
+         "detail_link": "https://contoh/2"},
+    ]}
+    return data, to_core_rows(data)
+
+
+def test_lebur_kembar_wakil_sitasi_terbanyak_tanpa_campur():
+    data, core = _core_kembar()
+    hasil, n = pg.lebur_kembar(core, data["rows"])
+    assert n == 1 and len(hasil["publications"]) == 2
+    wakil = hasil["publications"][1]
+    # Wakil = entri ke-3 (sitasi 9) APA ADANYA: publisher tetap None
+    # (tidak diisi dari kembarnya), link dan pages miliknya sendiri.
+    assert (wakil["title"], wakil["publisher"], wakil["pages"], wakil["link"]) == \
+        ("Judul Kembar", None, "10-20", "https://contoh/2")
+    assert [m["citation_count"] for m in hasil["publication_metrics"]] == [1, 9]
+    nama = [(t["publication_index"], t["author_name"])
+            for t in hasil["publication_authors"]]
+    assert nama == [(0, "C Tiga"), (1, "D Empat"), (1, "E Lima"), (1, "F Enam")]
+    # input tidak dimutasi
+    assert len(core["publications"]) == 3
+
+
+def test_lebur_kembar_seri_pilih_urutan_pertama():
+    data, core = _core_kembar()
+    data["rows"][2]["detail_citations"] = "3"
+    hasil, n = pg.lebur_kembar(core, data["rows"])
+    assert n == 1 and hasil["publications"][0]["link"] == "https://contoh/1"
+    assert [t["author_name"] for t in hasil["publication_authors"]
+            if t["publication_index"] == 0] == ["A Satu", "B Dua"]
+
+
+def test_lebur_kembar_tanpa_kembar_tidak_berubah():
+    data, core = _core_kembar()
+    data["rows"] = data["rows"][:2]
+    from src.transformation.publications import to_core_rows
+    core = to_core_rows(data)
+    hasil, n = pg.lebur_kembar(core, data["rows"])
+    assert n == 0 and hasil is core
+
+
+def test_muat_core_dari_envelope_melebur_sebelum_load(monkeypatch):
+    data, _ = _core_kembar()
+    tercatat = {}
+
+    def load_palsu(core, **kw):
+        tercatat["core"] = core
+        return pg._stats_kosong()
+    monkeypatch.setattr(pg, "load_core_rows", load_palsu)
+    stat = pg._muat_core_dari_envelope({"status": "SUCCESS", "data": data}, 9)
+    assert stat["kembar_dilebur"] == 1
+    assert len(tercatat["core"]["publications"]) == 2
+    assert len(tercatat["core"]["publication_metrics"]) == 2
