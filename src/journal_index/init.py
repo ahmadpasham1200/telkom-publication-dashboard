@@ -10,6 +10,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 
+# Pola non-jurnal didefinisikan sekali di nama_jurnal.py.
+from .nama_jurnal import alasan_non_jurnal, klasifikasi_nama
+
 STATUSES = {'indexed', 'not_indexed', 'not_found', 'unverified',
             'access_unavailable', 'error', 'excluded'}
 
@@ -31,14 +34,9 @@ def issns(value):
 
 
 def classify(title):
-    normalized = normalize_title(title)
-    if re.search(r'\b(proceedings|conference|symposium|workshop|seminar|prosiding|konferensi)\b', normalized):
-        return 'non_journal', 'Conference/proceedings venue'
-    if re.search(r'\b(journal|jurnal|bulletin|buletin|transactions|periodical)\b', normalized):
-        return 'journal', 'Explicit journal title marker; identity still requires source matching'
-    if re.search(r'\b(university|universitas|institute|institut|press|publisher|publishing)\b', normalized):
-        return 'non_journal', 'Institution/publisher venue'
-    return 'ambiguous', 'No explicit journal marker; source identity verification required before any index claim'
+    # Urutan dan teks alasan sama dengan versi lama; daftar kata ada di
+    # nama_jurnal (POLA_NON_JURNAL, POLA_PENANDA_JURNAL, POLA_INSTITUSI).
+    return klasifikasi_nama(normalize_title(title))
 
 
 @dataclass
@@ -60,6 +58,14 @@ def classify_scholar_publication(row):
     if venue_label in ('conference', 'konferensi', 'proceedings', 'prosiding', 'book', 'buku',
                        'book chapter', 'bab buku', 'thesis', 'dissertation', 'tesis', 'disertasi', 'skripsi'):
         return 'non_journal', 'Explicit non-journal Scholar venue label: ' + venue_label
+    # Penyaring tambahan: nama venue berpola konferensi/karya akhir
+    # (mis. seminar berlabel jurnal) tidak boleh lolos sebagai jurnal.
+    # Hanya bisa menambah non_journal, tidak pernah mengubah ke journal.
+    nama_venue = ((row.get('detail_journal') or '').strip() or (row.get('detail_venue') or '').strip()
+                  or (row.get('venue') or '').strip())
+    alasan = alasan_non_jurnal(normalize_title(nama_venue))
+    if alasan:
+        return 'non_journal', alasan
     if publication_type == 'journal' or (row.get('detail_journal') or '').strip():
         return 'journal', 'Explicit Scholar journal metadata'
     if venue_label in ('journal', 'jurnal'):

@@ -23,6 +23,8 @@ venv/
 
 # Data dosen (roster internal: Excel + file sementara Excel + artefak batch)
 data dosen/
+# Cadangan roster otomatis dari run_batch (berisi data pribadi)
+/data/dosen/backup/
 
 # Eksperimen: hanya file hasil perbandingan yang diabaikan.
 # Kode eksperimen (metode_*.py) dan README.md tetap ikut di-commit.
