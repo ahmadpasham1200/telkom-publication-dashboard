@@ -475,3 +475,170 @@ def test_fixture_tidak_dimutasi_oleh_pemetaan():
     salinan = copy.deepcopy(r)
     sp.detail_dari_respons(r)
     assert r == salinan
+
+
+# ============================================================
+# Artikel kembar: judul sama, citation_id berbeda
+# ============================================================
+#
+# Kejadian nyata: dua artikel berbeda di satu profil berjudul persis
+# sama. Pemetaan lama judul -> citation_id membuat artikel kedua
+# menerima detail artikel pertama (dibaca dari cache-nya) dan detail
+# artikel kedua tidak pernah diambil.
+
+JUDUL_KEMBAR = "Judul Kembar Sintetis"
+
+
+def router_kembar(n_lain=2, halaman_kedua=False):
+    """Daftar: n_lain artikel biasa + dua artikel berjudul sama
+    (cid(10), cid(11)) dengan detail berbeda. Bila halaman_kedua, artikel
+    kembar kedua ada di halaman daftar berikutnya."""
+    a1 = artikel(10, title=JUDUL_KEMBAR, year="2019", cited_by={"value": 5})
+    a2 = artikel(11, title=JUDUL_KEMBAR, year="2021", cited_by={"value": 7})
+    detail = {
+        cid(10): Resp(200, respons_detail(JUDUL_KEMBAR, journal="Jurnal A",
+                                          publication_date="2019/1/1")),
+        cid(11): Resp(200, respons_detail(JUDUL_KEMBAR, journal="Jurnal B",
+                                          publication_date="2021/6/1",
+                                          authors="X Satu, Y Dua")),
+    }
+    biasa = [artikel(i) for i in range(n_lain)]
+    if not halaman_kedua:
+        return Router(Resp(200, respons_daftar(biasa + [a1, a2])), detail=detail)
+    hal1 = respons_daftar(biasa + [a1])
+    hal1["serpapi_pagination"] = {"next": "https://serpapi.com/berikut"}
+    hal2 = respons_daftar([a2])
+
+    class RouterHalaman(Router):
+        def __call__(self, url, params=None, timeout=None):
+            if params.get("view_op") != "view_citation":
+                self.panggilan.append(dict(params))
+                return Resp(200, hal1 if params.get("start", 0) == 0 else hal2)
+            return super().__call__(url, params, timeout)
+
+    return RouterHalaman(None, detail=detail)
+
+
+def _baris_kembar(env):
+    return [r for r in env["data"]["rows"] if r["title"] == JUDUL_KEMBAR]
+
+
+def test_kembar_mendapat_detail_berbeda(tmp_path):
+    http = router_kembar()
+    env, info = ambil(tmp_path, http)
+    k1, k2 = _baris_kembar(env)
+    assert (k1["detail_journal"], k2["detail_journal"]) == ("Jurnal A", "Jurnal B")
+    assert k1["detail_authors"] != k2["detail_authors"]
+    assert k1["detail_url"] != k2["detail_url"]
+    # satu panggilan detail per citation_id unik, tidak ada yang dari cache
+    assert http.detail_dipanggil() == [cid(0), cid(1), cid(10), cid(11)]
+    assert info["detail_diambil"] == 4 and info["dari_cache"] == 0
+    assert info["panggilan_api"] == 1 + 4
+    # kunci privat citation_id tidak bocor ke envelope
+    assert all(sp._KUNCI_CID not in r for r in env["data"]["rows"])
+
+
+def test_kembar_cache_per_citation_id(tmp_path):
+    ambil(tmp_path, router_kembar())
+    nama = sorted(p.name for p in tmp_path.rglob("detail_*.json"))
+    assert nama == sorted("detail_hl-en_{}.json".format(cid(i).replace(":", "~"))
+                          for i in (0, 1, 10, 11))
+    # Run kedua: semuanya dari cache, detail kembar tetap berbeda.
+    http2 = router_kembar()
+    env2, info2 = ambil(tmp_path, http2)
+    assert http2.panggilan == [] and info2["panggilan_api"] == 0
+    k1, k2 = _baris_kembar(env2)
+    assert (k1["detail_journal"], k2["detail_journal"]) == ("Jurnal A", "Jurnal B")
+
+
+def test_kembar_hanya_kembar_kedua_yang_dipanggil_bila_lainnya_di_cache(tmp_path):
+    """Skenario perbaikan: cache sudah berisi daftar + detail semua
+    artikel kecuali kembar kedua -> tepat satu panggilan nyata."""
+    sp.CacheRespons(tmp_path).simpan(UID, 0, sp.parameter_daftar(UID, 0),
+                                     respons_daftar([artikel(0), artikel(1),
+                                                     artikel(10, title=JUDUL_KEMBAR),
+                                                     artikel(11, title=JUDUL_KEMBAR)]))
+    for i in (0, 1, 10):
+        sp.CacheRespons(tmp_path).simpan_detail(
+            UID, cid(i), sp.parameter_detail(UID, cid(i)),
+            respons_detail("Judul Detail Sintetis {}".format(i)))
+    http = router_kembar()
+    env, info = ambil(tmp_path, http, maks_panggilan=2)
+    assert http.detail_dipanggil() == [cid(11)] and len(http.panggilan) == 1
+    assert info["panggilan_api"] == 1 and info["dari_cache"] == 4
+    assert env["status"] == "SUCCESS" and env["data"]["mode_ambil"] == sp.MODE_PENUH
+    assert len(env["data"]["rows"]) == 4
+
+
+def test_kembar_di_halaman_berbeda_tidak_dibuang(tmp_path):
+    http = router_kembar(halaman_kedua=True)
+    env, _ = ambil(tmp_path, http)
+    assert len(_baris_kembar(env)) == 2
+    assert http.detail_dipanggil()[-2:] == [cid(10), cid(11)]
+
+
+def test_halaman_berulang_tetap_didedup_lewat_citation_id(tmp_path):
+    """Artikel yang SAMA (citation_id sama) muncul lagi di halaman
+    berikutnya -> tetap satu baris, seperti dedup judul sebelumnya."""
+    hal1 = respons_daftar([artikel(0), artikel(1)])
+    hal1["serpapi_pagination"] = {"next": "https://serpapi.com/berikut"}
+    hal2 = respons_daftar([artikel(1), artikel(2)])
+
+    class R(Router):
+        def __call__(self, url, params=None, timeout=None):
+            if params.get("view_op") != "view_citation":
+                self.panggilan.append(dict(params))
+                return Resp(200, hal1 if params.get("start", 0) == 0 else hal2)
+            return super().__call__(url, params, timeout)
+
+    http = R(None)
+    env, _ = ambil(tmp_path, http)
+    assert http.detail_dipanggil() == [cid(0), cid(1), cid(2)]
+    assert len(env["data"]["rows"]) == 3
+
+
+def test_lanjutan_judul_saja_tidak_membuang_kembar(tmp_path):
+    """Penyaring judul lama (tanpa citation_id) tidak boleh melewati
+    artikel kembar: judulnya tidak membedakan dua artikel."""
+    sudah = {pw.normalisasi_judul(JUDUL_KEMBAR),
+             pw.normalisasi_judul("Judul Detail Sintetis 0")}
+    http = router_kembar()
+    env, info = ambil(tmp_path, http, judul_berdetail=sudah)
+    assert http.detail_dipanggil() == [cid(1), cid(10), cid(11)]
+    assert info["judul_dilewati"] == 1 and env["data"]["mode_ambil"] == sp.MODE_LANJUTAN
+
+
+def test_lanjutan_citation_id_melewati_kembar_pertama_saja(tmp_path):
+    """Kembar pertama sudah berdetail (citation_id tersimpan), kembar
+    kedua belum -> kembar kedua tetap diambil dan tetap di envelope."""
+    sudah_judul = {pw.normalisasi_judul(JUDUL_KEMBAR)}
+    http = router_kembar()
+    env, info = ambil(tmp_path, http, judul_berdetail=sudah_judul,
+                      citation_tersimpan={cid(10)})
+    assert http.detail_dipanggil() == [cid(0), cid(1), cid(11)]
+    kembar = _baris_kembar(env)
+    assert len(kembar) == 1 and kembar[0]["detail_journal"] == "Jurnal B"
+    assert info["judul_dilewati"] == 1
+
+
+def test_incremental_citation_id_untuk_kembar(tmp_path):
+    http = router_kembar()
+    env, info = ambil(tmp_path, http,
+                      judul_sudah_tersimpan={pw.normalisasi_judul(JUDUL_KEMBAR)},
+                      citation_tersimpan={cid(10), cid(11)})
+    assert http.detail_dipanggil() == [cid(0), cid(1)]
+    assert env["data"]["mode_ambil"] == sp.MODE_INCREMENTAL and info["judul_dilewati"] == 2
+
+
+def test_judul_tunggal_tetap_dilewati_lewat_judul(tmp_path):
+    """Kompatibilitas RAW lama/Playwright: judul tunggal yang tersimpan
+    tetap dilewati walau citation_id-nya tidak ada di himpunan."""
+    sudah = {pw.normalisasi_judul("Judul Detail Sintetis {}".format(i)) for i in (0, 2)}
+    http = router(4)
+    env, info = ambil(tmp_path, http, judul_berdetail=sudah, citation_tersimpan=set())
+    assert http.detail_dipanggil() == [cid(1), cid(3)] and info["judul_dilewati"] == 2
+
+
+def test_citation_tersimpan_tanpa_penyaring_judul_tidak_sah(tmp_path):
+    with pytest.raises(ValueError):
+        ambil(tmp_path, router(1), citation_tersimpan={cid(0)})

@@ -131,6 +131,41 @@ _POLA_UID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # citation_id SerpApi: "<author_id>:<id publikasi>" (dipakai juga untuk
 # nama berkas cache, jadi hanya karakter aman).
 _POLA_CITATION = re.compile(r"^[A-Za-z0-9_-]{1,64}:[A-Za-z0-9_-]{1,64}$")
+
+#: Kunci PRIVAT per baris selama run: citation_id diambil LANGSUNG dari
+#: objek artikel SerpApi yang menghasilkan baris itu (bukan dicari lewat
+#: judul). Dibuang sebelum envelope dibuat, jadi struktur `rows` tidak
+#: berubah. Alasannya: dua artikel berbeda bisa berjudul persis sama;
+#: pemetaan judul -> citation_id dulu membuat artikel kembar kedua
+#: menerima detail artikel pertama.
+_KUNCI_CID = "_citation_id"
+
+
+def _cid_sah(cid):
+    """citation_id bila bentuknya sah, selain itu None."""
+    return cid if isinstance(cid, str) and _POLA_CITATION.match(cid) else None
+
+
+def _baris_dilewati(r, saring_judul, saring_citation, judul_kembar):
+    """True bila baris `r` dianggap SUDAH tersimpan/berdetail.
+
+    Urutan keputusan:
+      1. citation_id baris ada di `saring_citation` -> dilewati (kunci
+         paling aman, unik per artikel);
+      2. judul baris kembar di daftar ini (`judul_kembar`) -> TIDAK
+         dilewati lewat judul: judul tidak bisa membedakan dua artikel
+         berbeda, jadi hanya citation_id yang berlaku;
+      3. selain itu, judul ternormalisasi ada di `saring_judul` ->
+         dilewati (kompatibel dengan RAW lama dan sumber Playwright,
+         yang hanya dikenali lewat judul).
+    """
+    cid = r.get(_KUNCI_CID)
+    if saring_citation and cid and cid in saring_citation:
+        return True
+    judul = normalisasi_judul(r["title"])
+    if judul in judul_kembar:
+        return False
+    return judul in saring_judul
 _POLA_API_KEY_URL = re.compile(r"(api_key=)[^&\s\"']+", re.IGNORECASE)
 
 # Alasan berhenti (info["berhenti"]).
@@ -586,7 +621,8 @@ def detail_dari_respons(respons):
 
 def ambil_scholar_serpapi(uid, *, maks_panggilan, kuota_bulanan=KUOTA_BULANAN_BAWAAN,
                           ambil_detail=False, judul_sudah_tersimpan=None,
-                          judul_berdetail=None, folder_cache=None,
+                          judul_berdetail=None, citation_tersimpan=None,
+                          folder_cache=None,
                           verbose=True, http_get=None, kunci_api=None, sekarang=None):
     """Ambil publikasi satu profil lewat SerpApi: daftar, lalu (bila
     `ambil_detail`) detail tiap baris.
@@ -610,6 +646,14 @@ def ambil_scholar_serpapi(uid, *, maks_panggilan, kuota_bulanan=KUOTA_BULANAN_BA
         yang dilewati, serpapi_penuh bila tidak.
     Keduanya tidak boleh diberikan bersamaan. Daftar tetap diambil utuh.
 
+    `citation_tersimpan` (opsional, himpunan citation_id yang sudah
+    berdetail di RAW, baca_citation_tersimpan) melengkapi penyaring
+    judul yang aktif: baris dilewati bila citation_id-nya ada di sini,
+    ATAU bila judulnya ada di penyaring judul DAN judul itu tunggal di
+    daftar. Judul yang kembar di daftar hanya dilewati lewat
+    citation_id, supaya artikel kembar kedua tidak dianggap tersimpan
+    hanya karena judulnya sama.
+
     Detail: setiap panggilan view_citation dihitung ke `maks_panggilan`
     dan penghitung kuota (cadangan tetap berlaku), dicatat sebelum
     dikirim, tanpa percobaan ulang; galat apa pun menghentikan run.
@@ -627,6 +671,10 @@ def ambil_scholar_serpapi(uid, *, maks_panggilan, kuota_bulanan=KUOTA_BULANAN_BA
         raise ValueError("judul_sudah_tersimpan dan judul_berdetail tidak boleh bersamaan")
     if judul_berdetail is not None and not ambil_detail:
         raise ValueError("judul_berdetail hanya untuk ambil_detail=True")
+    if citation_tersimpan is not None and judul_sudah_tersimpan is None \
+            and judul_berdetail is None:
+        raise ValueError("citation_tersimpan hanya bersama judul_sudah_tersimpan "
+                         "atau judul_berdetail")
 
     penghitung = PenghitungKuota(folder_cache, kuota_bulanan, sekarang=sekarang)
     cache = CacheRespons(folder_cache, sekarang=sekarang)
@@ -638,7 +686,6 @@ def ambil_scholar_serpapi(uid, *, maks_panggilan, kuota_bulanan=KUOTA_BULANAN_BA
     t_mulai = time.perf_counter()
 
     rows, failures, seen = [], [], set()
-    citation_per_judul = {}
     name, h_index = None, None
     halaman, start = 0, 0
     partial = False
@@ -699,13 +746,22 @@ def ambil_scholar_serpapi(uid, *, maks_panggilan, kuota_bulanan=KUOTA_BULANAN_BA
             name = ((respons.get("author") or {}).get("name") or "").strip() or None
             h_index = h_index_dari_respons(respons)
         artikel = respons.get("articles") or []
+        # citation_id menempel pada baris dari artikelnya sendiri (per
+        # entri daftar, bukan per judul).
+        parsed = []
         for a in artikel:
-            judul = (a.get("title") or "").strip() if isinstance(a, dict) else ""
-            if judul and judul not in citation_per_judul:
-                citation_per_judul[judul] = a.get("citation_id")
-        valid = _collect_rows([baris_dari_artikel(a) for a in artikel], failures, start)
-        baru = [r for r in valid if r["title"] not in seen]
-        seen.update(r["title"] for r in baru)
+            baris = baris_dari_artikel(a)
+            baris[_KUNCI_CID] = a.get("citation_id")
+            parsed.append(baris)
+        valid = _collect_rows(parsed, failures, start)
+        # Dedup ANTARHALAMAN (sama dengan sebelumnya: di dalam satu
+        # halaman tidak ada dedup) memakai citation_id; judul hanya
+        # cadangan bila citation_id tidak sah. Dua artikel berjudul sama
+        # tetap dua baris, juga bila berada di halaman berbeda.
+        def _kunci_unik(r):
+            return _cid_sah(r[_KUNCI_CID]) or ("judul", r["title"])
+        baru = [r for r in valid if _kunci_unik(r) not in seen]
+        seen.update(_kunci_unik(r) for r in baru)
         rows.extend(baru)
         if not artikel or not (respons.get("serpapi_pagination") or {}).get("next"):
             break
@@ -728,7 +784,13 @@ def ambil_scholar_serpapi(uid, *, maks_panggilan, kuota_bulanan=KUOTA_BULANAN_BA
     tanpa_publikasi_baru = False
     if saring is not None and rows:
         terlihat = len(rows)
-        rows = [r for r in rows if normalisasi_judul(r["title"]) not in saring]
+        hitung_judul = {}
+        for r in rows:
+            j = normalisasi_judul(r["title"])
+            hitung_judul[j] = hitung_judul.get(j, 0) + 1
+        judul_kembar = {j for j, n in hitung_judul.items() if n > 1}
+        rows = [r for r in rows
+                if not _baris_dilewati(r, saring, citation_tersimpan, judul_kembar)]
         info["judul_dilewati"] = terlihat - len(rows)
         tanpa_publikasi_baru = not rows
         if verbose:
@@ -757,8 +819,8 @@ def ambil_scholar_serpapi(uid, *, maks_panggilan, kuota_bulanan=KUOTA_BULANAN_BA
         if verbose:
             print("  ambil detail SerpApi: {} publikasi".format(len(rows)))
         for i, r in enumerate(rows):
-            cid = citation_per_judul.get(r["title"])
-            if not isinstance(cid, str) or not _POLA_CITATION.match(cid):
+            cid = _cid_sah(r.get(_KUNCI_CID))
+            if cid is None:
                 # Kondisi data (bukan kegagalan proses): dicatat, tidak
                 # menyet partial - sama dengan baris tanpa detail_url di
                 # scraper.
@@ -821,6 +883,10 @@ def ambil_scholar_serpapi(uid, *, maks_panggilan, kuota_bulanan=KUOTA_BULANAN_BA
             parse_error=galat is not None and galat.jenis == "format",
             expected_empty=galat is None, partial=partial)
 
+    # Kunci privat citation_id tidak ikut ke envelope (struktur rows
+    # tetap sama dengan scraper).
+    for r in rows:
+        r.pop(_KUNCI_CID, None)
     data = _make_data(uid, name, h_index, rows, failures, DOMAIN, halaman,
                       time.perf_counter() - t_mulai, ambil_detail=bool(ambil_detail),
                       mode_ambil=mode) if rows else None

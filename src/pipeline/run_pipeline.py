@@ -108,6 +108,7 @@ from src.loading.postgres import (  # noqa: E402
     STATUS_SKIPPED,
     LoaderError,
     KOLOM_RAW_OPSIONAL,
+    baca_citation_tersimpan,
     baca_judul_tersimpan,
     cek_koneksi_db,
     connect,
@@ -254,6 +255,12 @@ def parse_args(argv=None):
                         "publikasi, dihitung ke --maks-panggilan). Judul "
                         "yang sudah berdetail di RAW dilewati. Butuh "
                         "migrasi sql/ddl/24")
+    p.add_argument("--detail-ulang", action="store_true",
+                   help="Hanya dengan --detail-serpapi: JANGAN melewati "
+                        "publikasi yang sudah berdetail di RAW; run penuh "
+                        "(serpapi_penuh) berisi semua publikasi. Cache "
+                        "lokal bulan berjalan tetap dipakai, jadi detail "
+                        "yang sudah di-cache tidak dibayar ulang")
     p.add_argument("--maks-panggilan", type=_bilangan_positif, default=None,
                    help="WAJIB untuk --sumber serpapi: batas keras "
                         "panggilan API SerpApi pada run ini (tanpa "
@@ -292,6 +299,10 @@ def periksa_argumen_sumber(parser, args):
                          "panggilan".format(serpapi.CADANGAN_KUOTA))
         if getattr(args, "detail_serpapi", False) and getattr(args, "tanpa_detail", False):
             parser.error("--detail-serpapi tidak boleh bersama --tanpa-detail")
+        if getattr(args, "detail_ulang", False) and not getattr(args, "detail_serpapi", False):
+            parser.error("--detail-ulang hanya bersama --detail-serpapi")
+    elif getattr(args, "detail_ulang", False):
+        parser.error("--detail-ulang hanya untuk --sumber serpapi --detail-serpapi")
     elif (args.maks_panggilan is not None or args.kuota_bulanan is not None
           or getattr(args, "detail_serpapi", False)):
         parser.error("--maks-panggilan, --kuota-bulanan, dan --detail-serpapi "
@@ -508,7 +519,10 @@ def main(argv=None):
                   serpapi.CADANGAN_KUOTA))
     print("  Mode       : {}".format("headed" if args.headed else "headless"))
     print("  Detail     : {}".format(
-        "diambil lewat SerpApi (judul yang sudah berdetail dilewati)" if detail_serpapi
+        "diambil lewat SerpApi (semua publikasi, --detail-ulang; cache lokal dipakai)"
+        if detail_serpapi and getattr(args, "detail_ulang", False)
+        else "diambil lewat SerpApi (publikasi yang sudah berdetail dilewati)"
+        if detail_serpapi
         else "TIDAK diambil (serpapi tanpa --detail-serpapi)" if pakai_serpapi
         else "TIDAK diambil (--tanpa-detail)" if args.tanpa_detail else "diambil"))
     print("  Batas batch: {}".format(args.batch))
@@ -555,15 +569,25 @@ def main(argv=None):
     _garis("TAHAP 1 - SCRAPE")
     info_serpapi = None
     judul_berdetail = None
-    if detail_serpapi:
-        # Jalur penuh melewati judul yang SUDAH berdetail di RAW (aturan
-        # baca_judul_tersimpan), supaya run yang terhenti tidak membayar
-        # ulang. Tanpa himpunan ini detail lama bisa dibayar ulang, jadi
-        # gagal membaca = berhenti sebelum panggilan.
+    citation_berdetail = None
+    if detail_serpapi and getattr(args, "detail_ulang", False):
+        # --detail-ulang: tanpa pelewatan (run penuh). Yang mencegah
+        # bayar ulang hanya cache lokal bulan berjalan dan
+        # --maks-panggilan.
+        print("  --detail-ulang: publikasi berdetail di RAW TIDAK dilewati; "
+              "cache lokal tetap dipakai.")
+    elif detail_serpapi:
+        # Jalur penuh melewati publikasi yang SUDAH berdetail di RAW
+        # (aturan baca_judul_tersimpan), supaya run yang terhenti tidak
+        # membayar ulang. Kuncinya citation_id (unik per artikel) dengan
+        # judul sebagai cadangan; judul kembar hanya dilewati lewat
+        # citation_id. Tanpa himpunan ini detail lama bisa dibayar
+        # ulang, jadi gagal membaca = berhenti sebelum panggilan.
         try:
             from src.ingestion.scrape_scholar_playwright import normalisasi_judul
             judul_berdetail = {normalisasi_judul(j)
                                for j in baca_judul_tersimpan(args.uid, url=args.url)}
+            citation_berdetail = baca_citation_tersimpan(args.uid, url=args.url)
         except Exception as exc:
             sys.stdout.flush()
             print("DATABASE TIDAK SIAP: judul berdetail tidak terbaca: {}: {}".format(
@@ -577,7 +601,8 @@ def main(argv=None):
                 maks_panggilan=args.maks_panggilan,
                 kuota_bulanan=args.kuota_bulanan,
                 verbose=not args.diam,
-                **({"ambil_detail": True, "judul_berdetail": judul_berdetail}
+                **({"ambil_detail": True, "judul_berdetail": judul_berdetail,
+                    "citation_tersimpan": citation_berdetail}
                    if detail_serpapi else {}),
             )
             if envelope is None:

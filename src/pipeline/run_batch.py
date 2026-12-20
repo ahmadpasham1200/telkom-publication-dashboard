@@ -1366,9 +1366,14 @@ def _proses_incremental(args, uid, baris_referensi, maks_panggilan=None):
     try:
         from src.ingestion.scrape_scholar_playwright import (
             MAX_BATCHES, normalisasi_judul, scrape_scholar)
-        from src.loading.postgres import baca_judul_tersimpan
+        from src.loading.postgres import baca_citation_tersimpan, baca_judul_tersimpan
         judul_raw = baca_judul_tersimpan(uid, url=args.url)
         judul_set = {normalisasi_judul(j) for j in judul_raw}
+        # SerpApi: citation_id (unik per artikel) melengkapi judul, supaya
+        # artikel kembar berjudul sama tidak dianggap tersimpan. Jalur
+        # Playwright tetap memakai judul saja (perilaku tidak berubah).
+        citation_set = (baca_citation_tersimpan(uid, url=args.url)
+                        if pakai_serpapi else None)
     except Exception as exc:
         print("  (peringatan) Tidak bisa membaca judul tersimpan untuk "
               "{}: {}: {}".format(uid, type(exc).__name__,
@@ -1390,6 +1395,7 @@ def _proses_incremental(args, uid, baris_referensi, maks_panggilan=None):
                             else args.maks_panggilan),
             kuota_bulanan=args.kuota_bulanan,
             judul_sudah_tersimpan=judul_set,
+            citation_tersimpan=citation_set,
             verbose=not args.diam,
             # Detail hanya untuk judul baru (judul_set = judul yang sudah
             # berdetail, aturan baca_judul_tersimpan).

@@ -115,7 +115,8 @@ def db_tiruan(monkeypatch):
     # Jalur detail: kolom migrasi 24 (bawaan: sudah ada) dan judul yang
     # sudah berdetail di RAW (bawaan: tidak ada). `judul` boleh berisi
     # Exception untuk menguji gagal baca.
-    keadaan.update({"kolom_hilang": [], "kolom_dicek": 0, "judul": [], "judul_dibaca": 0})
+    keadaan.update({"kolom_hilang": [], "kolom_dicek": 0, "judul": [], "judul_dibaca": 0,
+                    "citation": set(), "citation_dibaca": 0})
 
     def kolom_hilang(url=None):
         keadaan["kolom_dicek"] += 1
@@ -132,6 +133,12 @@ def db_tiruan(monkeypatch):
     monkeypatch.setattr(run_pipeline, "load_scholar_run", muat)
     monkeypatch.setattr(run_pipeline, "kolom_raw_opsional_hilang", kolom_hilang)
     monkeypatch.setattr(run_pipeline, "baca_judul_tersimpan", judul)
+
+    def citation(uid, url=None):
+        keadaan["citation_dibaca"] += 1
+        return set(keadaan["citation"])
+
+    monkeypatch.setattr(run_pipeline, "baca_citation_tersimpan", citation)
     return keadaan
 
 
@@ -348,6 +355,7 @@ def test_incremental_serpapi_meneruskan_judul_dan_sisa(tmp_path, monkeypatch):
     dengan sisa batas dan himpunan judul tersimpan."""
     monkeypatch.setattr(run_batch.run_pipeline, "cek_koneksi_db", lambda url=None: None)
     monkeypatch.setattr(pg, "baca_judul_tersimpan", lambda uid, url=None: ["Judul Lama"])
+    monkeypatch.setattr(pg, "baca_citation_tersimpan", lambda uid, url=None: {"U:lama"})
     tercatat = {}
 
     def ambil_palsu(uid, **kw):
@@ -359,6 +367,7 @@ def test_incremental_serpapi_meneruskan_judul_dan_sisa(tmp_path, monkeypatch):
     assert hasil["exit_code"] == run_pipeline.EXIT_SERPAPI_BERHENTI
     assert tercatat["maks_panggilan"] == 4
     assert tercatat["judul_sudah_tersimpan"] == {"judul lama"}
+    assert tercatat["citation_tersimpan"] == {"U:lama"}
 
 
 # ============================================================
@@ -579,6 +588,7 @@ def test_incremental_meneruskan_ambil_detail(tmp_path, monkeypatch):
     monkeypatch.setattr(run_batch.run_pipeline, "kolom_raw_opsional_hilang",
                         lambda url=None: [])
     monkeypatch.setattr(pg, "baca_judul_tersimpan", lambda uid, url=None: ["Judul Lama"])
+    monkeypatch.setattr(pg, "baca_citation_tersimpan", lambda uid, url=None: {"U:lama"})
     tercatat = {}
 
     def ambil_palsu(uid, **kw):
@@ -678,3 +688,107 @@ def test_sql_judul_berdetail_serpapi_dihitung_tersimpan(koneksi_uji):
     _sisip(koneksi_uji, _env("PARTIAL_SUCCESS", "serpapi", data=data), "UJIjdl00AAAAJ",
            datetime(2099, 8, 1))
     assert pg.baca_judul_tersimpan("UJIjdl00AAAAJ") == ["Sudah Detail"]
+
+
+# ============================================================
+# Artikel kembar: citation_id dan --detail-ulang
+# ============================================================
+
+@pytest.mark.parametrize("argv", [
+    ["--id=X", "--sumber=serpapi", "--maks-panggilan=2", "--detail-ulang"],
+    ["--id=X", "--detail-ulang"],
+])
+def test_detail_ulang_tanpa_detail_serpapi_ditolak(argv):
+    with pytest.raises(SystemExit):
+        run_pipeline.parse_args(argv)
+
+
+def test_pipeline_detail_meneruskan_citation_tersimpan(serpapi_tiruan, db_tiruan,
+                                                      tmp_path):
+    """citation_id tersimpan ikut menyaring: artikel ke-0 dilewati lewat
+    citation_id walau judulnya tidak ada di himpunan judul."""
+    db_tiruan["citation"] = {UID + ":z0"}
+    rc = run_pipeline.main(_argv_detail(tmp_path, "--maks-panggilan=5"))
+    assert rc == 0 and db_tiruan["citation_dibaca"] == 1
+    assert [p.get("citation_id") for p in serpapi_tiruan["panggilan"][1:]] == [UID + ":z1"]
+    assert db_tiruan["envelope"][0]["data"]["mode_ambil"] == sp.MODE_LANJUTAN
+
+
+def test_pipeline_detail_ulang_tanpa_pelewatan(serpapi_tiruan, db_tiruan, tmp_path,
+                                              capsys):
+    """--detail-ulang: RAW tidak dibaca untuk pelewatan, semua publikasi
+    di envelope, mode serpapi_penuh."""
+    db_tiruan["judul"] = ["Judul Integrasi 0", "Judul Integrasi 1"]
+    db_tiruan["citation"] = {UID + ":z0", UID + ":z1"}
+    rc = run_pipeline.main(_argv_detail(tmp_path, "--maks-panggilan=5", "--detail-ulang"))
+    assert rc == 0
+    assert db_tiruan["judul_dibaca"] == 0 and db_tiruan["citation_dibaca"] == 0
+    assert [p.get("citation_id") for p in serpapi_tiruan["panggilan"][1:]] == [
+        UID + ":z0", UID + ":z1"]
+    env = db_tiruan["envelope"][0]
+    assert env["data"]["mode_ambil"] == sp.MODE_PENUH and len(env["data"]["rows"]) == 2
+    assert "--detail-ulang" in capsys.readouterr().out
+
+
+def test_pipeline_detail_ulang_memakai_cache(serpapi_tiruan, db_tiruan, tmp_path):
+    """Run --detail-ulang kedua dalam bulan yang sama: semuanya dari cache,
+    tanpa panggilan."""
+    assert run_pipeline.main(_argv_detail(tmp_path, "--maks-panggilan=5",
+                                          "--detail-ulang")) == 0
+    n = len(serpapi_tiruan["panggilan"])
+    assert run_pipeline.main(_argv_detail(tmp_path, "--maks-panggilan=5",
+                                          "--detail-ulang")) == 0
+    assert len(serpapi_tiruan["panggilan"]) == n
+    assert db_tiruan["envelope"][1]["data"]["mode_ambil"] == sp.MODE_PENUH
+
+
+def test_incremental_playwright_tidak_membaca_citation(tmp_path, monkeypatch):
+    """Jalur Playwright tidak berubah: citation_id tidak dibaca."""
+    monkeypatch.setattr(run_batch.run_pipeline, "cek_koneksi_db", lambda url=None: None)
+    monkeypatch.setattr(run_batch.run_pipeline, "run_pembatasan_terakhir",
+                        lambda url=None: None)
+    monkeypatch.setattr(pg, "baca_judul_tersimpan", lambda uid, url=None: ["Judul Lama"])
+
+    def dilarang(uid, url=None):
+        raise AssertionError("jalur Playwright tidak boleh membaca citation_id")
+    monkeypatch.setattr(pg, "baca_citation_tersimpan", dilarang)
+    tercatat = {}
+
+    async def scrape_palsu(uid, **kw):
+        tercatat.update(kw)
+        raise KeyboardInterrupt
+    import src.ingestion.scrape_scholar_playwright as pwmod
+    monkeypatch.setattr(pwmod, "scrape_scholar", scrape_palsu)
+    a = _args_batch(tmp_path)
+    with pytest.raises(KeyboardInterrupt):
+        run_batch._proses_incremental(a, "ID_A", None)
+    assert tercatat["judul_sudah_tersimpan"] == {"judul lama"}
+    assert "citation_tersimpan" not in tercatat
+
+
+def test_sql_citation_berdetail_dari_detail_url(koneksi_uji):
+    """citation_id diambil dari detail_url baris berdetail di run
+    SUCCESS/PARTIAL; baris tanpa detail, run fatal, dan scholar lain
+    tidak dihitung. Dua artikel kembar tetap dua citation_id."""
+    url = ("https://scholar.google.com/citations?view_op=view_citation&hl=en"
+           "&user=UJIcid00AAAAJ&citation_for_view={}")
+    data = {"scholar_id": "x", "ambil_detail": True, "mode_ambil": "serpapi_penuh",
+            "rows": [
+                {"title": "Kembar", "detail_title": "Kembar",
+                 "detail_url": url.format("UJIcid00AAAAJ:aaa")},
+                {"title": "Kembar", "detail_title": "Kembar",
+                 "detail_url": url.format("UJIcid00AAAAJ%3Abbb") + "&x=1"},
+                {"title": "Belum", "detail_title": None,
+                 "detail_url": url.format("UJIcid00AAAAJ:ccc")},
+                {"title": "Tanpa URL", "detail_title": "Tanpa URL", "detail_url": None}]}
+    _sisip(koneksi_uji, _env("SUCCESS", "serpapi", data=data), "UJIcid00AAAAJ",
+           datetime(2099, 9, 1))
+    fatal = dict(data, rows=[{"title": "F", "detail_title": "F",
+                              "detail_url": url.format("UJIcid00AAAAJ:fff")}])
+    _sisip(koneksi_uji, _env("RATE_LIMITED", "serpapi", data=fatal), "UJIcid00AAAAJ",
+           datetime(2099, 9, 2))
+    _sisip(koneksi_uji, _env("SUCCESS", "google_scholar", data=data), "UJIlain0AAAAJ",
+           datetime(2099, 9, 3))
+    assert pg.baca_citation_tersimpan("UJIcid00AAAAJ") == {
+        "UJIcid00AAAAJ:aaa", "UJIcid00AAAAJ:bbb"}
+    assert pg.baca_citation_tersimpan("UJItidak0AAAAJ") == set()

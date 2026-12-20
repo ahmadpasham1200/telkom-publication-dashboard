@@ -214,6 +214,7 @@ __all__ = [
     "load_core_rows",
     "load_scholar_run",
     "baca_judul_tersimpan",
+    "baca_citation_tersimpan",
     "daftar_run_core_dari_raw",
     "muat_core_dari_raw",
     "ids_riwayat_lengkap",
@@ -3536,6 +3537,45 @@ def baca_judul_tersimpan(scholar_id, url=None) -> list:
         conn.close()
     return [j for j in judul_mentah
             if j is not None and str(j).strip() != ""]
+
+
+# Aturan baris sama dengan _SQL_JUDUL_TERSIMPAN (run SUCCESS/PARTIAL,
+# detail_title tidak kosong), tetapi yang diambil citation_id dari
+# detail_url ("...citation_for_view=<author_id>:<id publikasi>..."),
+# bentuk URL yang sama untuk sumber SerpApi dan Playwright.
+_SQL_CITATION_TERSIMPAN = (
+    "SELECT DISTINCT substring(r.elem->>'detail_url' "
+    "                          FROM 'citation_for_view=([^&#]+)') AS cid "
+    "FROM raw.scholar_scrape_result s "
+    "CROSS JOIN LATERAL jsonb_array_elements("
+    "    CASE WHEN jsonb_typeof(s.raw_envelope->'data'->'rows') = 'array' "
+    "         THEN s.raw_envelope->'data'->'rows' ELSE '[]'::jsonb END"
+    ") AS r(elem) "
+    "WHERE s.scholar_id = :sid "
+    "  AND s.status IN ('SUCCESS', 'PARTIAL_SUCCESS') "
+    "  AND coalesce(btrim(r.elem->>'detail_title'), '') <> ''"
+)
+
+
+def baca_citation_tersimpan(scholar_id, url=None) -> set:
+    """citation_id publikasi yang SUDAH berdetail untuk satu scholar_id.
+
+    Pasangan baca_judul_tersimpan dengan kunci yang unik per artikel:
+    dua artikel berbeda bisa berjudul sama, tetapi citation_id-nya
+    selalu berbeda. Dipakai jalur SerpApi (lanjutan dan incremental)
+    bersama himpunan judul; judul tetap dipakai untuk baris lama yang
+    tidak punya detail_url. Nilai URL-encoded (%3A) diterjemahkan.
+
+    Hanya membaca; melempar exception bila DB tidak bisa diakses.
+    """
+    from urllib.parse import unquote
+    sql = sa.text(_SQL_CITATION_TERSIMPAN)
+    conn = connect(url=url)
+    try:
+        mentah = [row[0] for row in conn.execute(sql, {"sid": scholar_id})]
+    finally:
+        conn.close()
+    return {unquote(c).strip() for c in mentah if c and unquote(c).strip()}
 
 
 # ============================================================
