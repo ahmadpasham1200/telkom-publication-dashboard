@@ -1,0 +1,6 @@
+scholar_id,status,last_check_utc,last_result,catatan
+8kDg_v4AAAAJ,OK_RAW,2026-12-21T14:46:57Z,SUCCESS,exit=0; jalur=incremental; pemeriksaan=berhasil; bukti=mode_tercatat
+VdPx-dgAAAAJ,OK_RAW,2026-12-21T14:50:53Z,SUCCESS,exit=0; jalur=penuh; pemeriksaan=-; bukti=mode_tercatat
+GHtaGbQAAAAJ,OK_RAW,2026-12-21T14:55:24Z,SUCCESS,exit=0; jalur=penuh; pemeriksaan=-; bukti=mode_tercatat
+et_PgM0AAAAJ,OK_RAW,2026-12-21T15:00:18Z,SUCCESS,exit=0; jalur=penuh; pemeriksaan=-; bukti=mode_tercatat
+IlzricYAAAAJ,OK_RAW,2026-12-21T15:03:29Z,PARTIAL_SUCCESS,exit=0; jalur=penuh; pemeriksaan=-; bukti=-
