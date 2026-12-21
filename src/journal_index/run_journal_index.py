@@ -17,6 +17,7 @@ from . import scopus, scimagojr, sinta, scimago_manual
 from .init import candidates, result, issns, normalize_title
 from .crossref_store import CrossrefSchemaError
 from . import sinta_catalog
+from . import verifikasi_sinta
 
 LOG = logging.getLogger(__name__)
 SOURCES = {'scopus': scopus.check, 'scimagojr': scimagojr.check, 'sinta': sinta.check}
@@ -559,8 +560,10 @@ def run_checks(engine, selected, sources, retry_failed=False, delay=1.0,
 
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument('--limit', type=int, default=20, help='Maximum candidates (1..200; default 20)')
-    cli.add_argument('--row-limit', type=int, default=1000, help='Bounded publication window (1..10000)')
+    # Default None supaya --sinta bisa menolak --limit/--row-limit yang diberikan
+    # eksplisit; nilai bawaan (20/1000) dipasang di main() untuk mode lain.
+    cli.add_argument('--limit', type=int, default=None, help='Maximum candidates (1..200; default 20)')
+    cli.add_argument('--row-limit', type=int, default=None, help='Bounded publication window (1..10000; default 1000)')
     cli.add_argument('--source', choices=[*SOURCES, 'scimago', 'all', 'http', 'local'], default='all',
                      help="Check sources; 'http'/'local' memilih sumber halaman katalog SINTA pada --sync-sinta-catalog")
     cli.add_argument('--html-dir', type=Path, default=sinta_catalog.DEFAULT_HTML_DIR,
@@ -579,6 +582,11 @@ def parser():
     mode.add_argument('--save', action='store_true', help='Explicitly check sources and upsert catalogue/verifications')
     mode.add_argument('--sync-catalog', action='store_true', help='Explicitly create/upsert catalogue only; no source requests')
     cli.add_argument('--sync-sinta-catalog', action='store_true', help='Fetch the SINTA affiliation journal catalogue; dry-run unless --save')
+    # Di luar grup mutex (seperti --sync-sinta-catalog) agar --sinta --save sah.
+    cli.add_argument('--sinta', action='store_true',
+                     help='Snapshot utuh hasil pencocokan SINTA per jurnal dari mart.v_indeks_jurnal '
+                          'ke RAW (migrasi 27); dry-run (hanya SELECT) kecuali --save; '
+                          'menolak --limit/--row-limit')
     mode.add_argument('--check-scopus', action='store_true',
                       help='Match journal candidates against the local Scopus Excel master; '
                            'read-only without --save-scopus, no HTTP and no DDL')
@@ -629,9 +637,80 @@ def validate_database_name(target, writing=False):
         raise ValueError('Journal catalogue writes require publication_dashboard')
 
 
+# Mode lain yang tidak boleh digabung dengan --sinta (nama atribut argparse).
+_BUKAN_UNTUK_SINTA = (
+    'sync_catalog', 'check_scopus', 'scimago', 'scopus', 'manual_scimago', 'check_crossref',
+    'enrich_crossref', 'crossref_scimago', 'sync_sinta_catalog', 'save_scopus', 'save_crossref',
+    'save_scimago', 'refresh_crossref', 'fill_raw_crossref', 'retry_failed', 'scholar_id',
+    'scopus_evidence_file', 'captured_at', 'test_db_allowlist', 'confirm_test_db', 'crossref_ttl',
+)
+
+
+def validasi_argumen_sinta(cli, args):
+    """--sinta selalu snapshot utuh; hanya boleh dipasangkan dengan --dry-run atau --save."""
+    if args.limit is not None or args.row_limit is not None:
+        cli.error('--sinta menyimpan snapshot UTUH semua jurnal di mart.v_indeks_jurnal; '
+                  '--limit/--row-limit tidak berlaku. Jalankan tanpa --limit.')
+    lain = [n for n in _BUKAN_UNTUK_SINTA if getattr(args, n)]
+    if lain or args.source != 'all':
+        cli.error('--sinta tidak bisa digabung dengan mode lain; pakai sendiri, '
+                  'dengan --dry-run (bawaan) atau --save')
+
+
+def jalankan_sinta(save=False):
+    """Mode --sinta: dry-run hanya SELECT; --save menulis dalam SATU transaksi.
+
+    Penulisan hanya ke publication_dashboard (validate_database_name). Tidak
+    ada DDL dari Python: bila tabel migrasi 27 belum ada, berhenti (exit 3).
+    Exit: 0 berhasil, 1 galat, 3 objek DB belum ada, 4 kunci nama tidak konsisten.
+    """
+    from dotenv import load_dotenv
+    from src.loading.postgres import build_engine
+    load_dotenv(Path(__file__).resolve().parents[2] / '.env')
+    target = (os.getenv('POSTGRES_DB') or '').strip()
+    try:
+        validate_database_name(target, writing=save)
+    except ValueError as galat:
+        # Pesan penjaga nama database aman dicetak (tanpa kredensial).
+        LOG.error('SINTA: %s', galat)
+        return 1
+    engine = None
+    try:
+        engine = build_engine()
+        if engine.url.database != target:
+            raise verifikasi_sinta.GalatSinta('Database configuration mismatch')
+        with (engine.begin() if save else engine.connect()) as conn:
+            if conn.execute(sa.text('SELECT current_database()')).scalar_one() != target:
+                raise verifikasi_sinta.GalatSinta('Database connection mismatch')
+            hasil = verifikasi_sinta.jalankan(conn, simpan_ke_db=save, database=target)
+            if not save:
+                # Dry-run: tidak ada yang ditulis; tutup transaksi baca secara eksplisit.
+                conn.rollback()
+        print(json.dumps(hasil, ensure_ascii=True, default=str, indent=2))
+        if not hasil['tabel_ada']:
+            print('Catatan: tabel migrasi 27 belum ada; --save akan berhenti sampai '
+                  'sql/ddl/27_create_sinta_journal_verification.sql diterapkan.')
+        return 0
+    except verifikasi_sinta.GalatSinta as galat:
+        LOG.error('SINTA: %s', galat)
+        return galat.kode_keluar
+    except Exception as galat:
+        # Detail galat disembunyikan: bisa memuat konfigurasi koneksi.
+        LOG.error('SINTA gagal (%s); detail disembunyikan; tidak ada yang tersimpan',
+                  type(galat).__name__)
+        return 1
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+
 def main(argv=None):
     cli = parser()
     args = cli.parse_args(argv)
+    if args.sinta:
+        validasi_argumen_sinta(cli, args)
+    args.limit = 20 if args.limit is None else args.limit
+    args.row_limit = 1000 if args.row_limit is None else args.row_limit
     automatic_mode = 'scimago' if args.scimago else 'scopus' if args.scopus else None
     if args.source == 'scimago':
         args.source = 'scimagojr'
@@ -710,6 +789,8 @@ def main(argv=None):
             test_target = load_target(args.test_db_allowlist, args.confirm_test_db)
         except ValueError as exc:
             cli.error(str(exc))
+    if args.sinta:
+        return jalankan_sinta(save=args.save)
     engine = None
     try:
         if args.sync_sinta_catalog:

@@ -1128,3 +1128,46 @@ Migration additive `sql/ddl/18_add_sinta_catalog_source_type.sql` menambah kolom
 `source_type` (`http`/`local`, default `http`) dan menjadikan `source_url`
 nullable: HTML lokal tanpa komentar `saved from url`/canonical dibiarkan kosong,
 tidak mengarang URL. Terapkan manual di database utama setelah peninjauan.
+
+## RAW hasil pencocokan SINTA — `--sinta` (migrasi 27)
+
+Menyimpan hasil pencocokan SINTA per jurnal dari `mart.v_indeks_jurnal` ke
+lapisan RAW untuk keperluan cleaning data. Modul: `verifikasi_sinta.py`.
+DDL: `sql/ddl/27_create_sinta_journal_verification.sql` (diterapkan manual
+lewat pgAdmin; Python tidak pernah menjalankan DDL).
+
+- **Dua tabel append-only** (trigger menolak UPDATE/DELETE/TRUNCATE):
+  `raw.sinta_verifikasi_eksekusi` (satu baris per eksekusi: waktu, database,
+  `versi_aturan`, `sidik_ocr`, `jumlah_jurnal`, `jumlah_per_tingkat`) dan
+  `raw.sinta_journal_verification` (satu baris per jurnal per eksekusi, FK ke
+  `eksekusi_id`).
+- **Snapshot utuh**: semua jurnal di view, termasuk `non_journal`. `--limit`
+  dan `--row-limit` ditolak.
+- **Dry-run bawaan** (hanya SELECT); `--save` menulis header dan semua baris
+  dalam satu transaksi, hanya ke `publication_dashboard`. Idempoten per
+  eksekusi (`ON CONFLICT DO NOTHING` pada `eksekusi_id` dan
+  `(eksekusi_id, kunci_jurnal)`); sebelum COMMIT jumlah baris dicocokkan
+  dengan header, bila beda transaksi dibatalkan.
+- **Tidak ada pencocokan ulang**: kolom disalin dari view;
+  `nama_bersih`/`kunci_longgar` dari `mart.v_indeks_raw_terbaru`,
+  `peringkat_angka`/`perlu_verifikasi_sk` dari `mart.v_sinta_peringkat_terkini`.
+
+Urutan perintah indeks jurnal:
+
+```powershell
+python -m src.journal_index.run_journal_index --scimago
+python -m src.journal_index.run_journal_index --scopus --limit 200
+python -m src.journal_index.isi_kunci_nama --daftar-ocr LOKASI_DAFTAR_PUTIH_OCR.csv --save
+python -m src.journal_index.run_journal_index --sinta          # dry-run, ringkasan jumlah
+python -m src.journal_index.run_journal_index --sinta --save   # simpan snapshot
+```
+
+Exit `--sinta`: 0 berhasil, 1 galat (tidak ada yang tersimpan), 3 objek DB
+belum ada (migrasi 25/26/27), 4 kunci nama kosong atau versi/sidik tidak
+tunggal. Kueri contoh untuk rekan tim (SINTA berdampingan dengan SCImago dan
+Scopus, beserta tanggal periksa tiap sumber):
+`sql/maintenance/10_contoh_raw_sinta_berdampingan.sql`.
+
+Tes: `tests/test_verifikasi_sinta.py` (tanpa DB) dan
+`tests/test_verifikasi_sinta_db.py` (`POSTGRES_DB=publication_test`, satu
+transaksi yang selalu di-ROLLBACK).
